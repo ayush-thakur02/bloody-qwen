@@ -8,3 +8,6 @@
 *.obj
 /bloody_qwen
 *.gguf
+/bloody-qwen
+/models/
+__pycache__/

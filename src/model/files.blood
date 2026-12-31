@@ -1,0 +1,64 @@
+/// The GGUF files of a model, memory-mapped and never copied.
+namespace bloody_qwen.model
+
+pub const MAX_FILES: u64 = 3
+
+/// Read-only maps of the GGUF split files. Unused slots are empty.
+pub linear struct Files {
+    pub a: std.ReadMap
+    pub b: std.ReadMap
+    pub c: std.ReadMap
+}
+
+@inline
+pub fn Files.data(f: Files, i: u64) -> [u8] {
+    if i == 0 { f.a.view_of() } else if i == 1 { f.b.view_of() } else { f.c.view_of() }
+}
+
+priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+}
+
+/// Maps one to three files.
+pub fn Files.open(paths: Vec<str>) -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Fails on more files than there are slots; later tensors would be reported missing otherwise.
+    if paths.len() == 0 || paths.len() > MAX_FILES {
+        fail std.sys.IoError { path: "expected 1 to 3 GGUF files", kind: .Invalid }
+    }
+    let a = map_file(paths[0])?
+    errdefer { let _ = try std.ReadMap.close(move a) }
+    let b = if paths.len() > 1 { map_file(paths[1])? } else { std.ReadMap.empty() }
+    errdefer { let _ = try std.ReadMap.close(move b) }
+    let c = if paths.len() > 2 { map_file(paths[2])? } else { std.ReadMap.empty() }
+    Files { a: move a, b: move b, c: move c }
+}
+
+/// Unmaps them. Errors are ignored: nothing was written.
+pub fn Files.close(move f: Files) {
+    let Files { a, b, c } = move f
+    let _ = try std.ReadMap.close(move a)
+    let _ = try std.ReadMap.close(move b)
+    let _ = try std.ReadMap.close(move c)
+}
+
+/// Expands `...-00001-of-0000N.gguf` to all N paths; any other path stands alone.
+pub fn split_paths(first: str) -> Vec<str> {
+    let mark = "-00001-of-"
+    let at = first.find(mark) catch { NotFound {} => return [first.clone()] }
+    let tail = at + mark.len()
+    if first.len() < tail + 5 { return [first.clone()] }
+    let n = std.num.parse_u64(first[tail..tail + 5]) catch { std.Malformed { .. } | std.Overflow { .. } => return [first.clone()] }
+    let out: Vec<str> = []
+    for i in 1..=n {
+        let num = "$i"
+        let pad = "00000"[0..5 - num.len()]
+        out.push("${first[0..at]}-$pad$num${first[tail - 4..first.len()]}")
+    }
+    out
+}
+
+test "split paths expand" {
+    let p = split_paths("d/m-00001-of-00002.gguf")
+    assert p.len() == 2 && p[0] == "d/m-00001-of-00002.gguf" && p[1] == "d/m-00002-of-00002.gguf"
+    assert split_paths("x.gguf").len() == 1
+}

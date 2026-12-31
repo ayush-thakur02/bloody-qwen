@@ -1,5 +1,5 @@
 /// Character classes of the tokenizer's split pattern, from Unicode 15.1.0 general categories.
-namespace bloody_qwen.unicode
+namespace bloody_qwen.text
 
 pub const OTHER: u32 = 0
 pub const LETTER: u32 = 1

@@ -1,0 +1,106 @@
+/// Hyper-connections: four residual streams are mixed into each block's input, and its output is
+/// added back to all of them.
+namespace bloody_qwen.engine
+
+/// Tokens a mixer handles at once in a batch. The streams of one token are 32 KB of floats, so this
+/// keeps a chunk within the second-level cache.
+priv const MIX_CHUNK: u64 = 32
+
+/// A chunk of tokens between the two halves of [[mix_streams]].
+priv struct Mixing {
+    x: Vec<f32>
+    low: Vec<f32>
+    inject: Vec<f32>
+}
+
+/// Reads the four streams `h` into one block input: norm, then a low-rank gate per stream.
+///
+/// Returns the mixed input and, per token and stream, how strongly the block's output is added
+/// back by [[add_to_streams]].
+priv fn mix_streams(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, m: bloody_qwen.model.Mixer, h: Vec<f32>, n: u64) -> (Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    let wide = c.streams * c.embd
+    let out: Vec<f32> = Vec.filled(n * c.embd, 0.0)
+    if n < 4 * MIX_CHUNK {
+        // Too few tokens to go round: spread the rows of each product instead.
+        let x = h.clone()
+        std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), wide, { _t: u64, mut part: [f32] => {
+            grouped_norm(mut part, m.norm.view_of(), c.embd, c.eps)
+        } })
+        let (lo, inject) = split_low(c, matmul(files, m.down, acts_for(x, n, [m.down])), m.down.rows)
+        let gate = matmul(files, m.up, acts_for(lo, n, [m.up]))
+        let gv = gate.view_of()
+        let xv = x.view_of()
+        std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), c.embd, { t: u64, mut part: [f32] => {
+            gate_streams(c, xv[t * wide..(t + 1) * wide], gv[t * wide..(t + 1) * wide], mut part)
+        } })
+        return (out, inject)
+    }
+    let hv = h.view_of()
+    let mids: Vec<Mixing> = []
+    for _ in 0..(n + MIX_CHUNK - 1) / MIX_CHUNK { mids.push(Mixing { x: [], low: [], inject: [] }) }
+    std.tasks.par_for_chunks_mut<Mixing>(mut mids.view_of_mut(), 1, { i: u64, mut part: [Mixing] => {
+        let from = i * MIX_CHUNK
+        let k = std.num.min(MIX_CHUNK, n - from)
+        let x = hv[from * wide..(from + k) * wide].to_vec()
+        for t in 0..k { grouped_norm(mut x.items.slice_mut(t * wide, (t + 1) * wide), m.norm.view_of(), c.embd, c.eps) }
+        let (low, inject) = split_low(c, matmul_here(files, m.down, x.view_of(), k), m.down.rows)
+        part[0] = Mixing { x, low, inject }
+    } })
+    let mv = mids
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), MIX_CHUNK * c.embd, { i: u64, mut part: [f32] => {
+        let k = part.len() / c.embd
+        let gate = matmul_here(files, m.up, mv[i].low.view_of(), k)
+        for t in 0..k {
+            gate_streams(c, mv[i].x.view_of()[t * wide..(t + 1) * wide], gate.view_of()[t * wide..(t + 1) * wide], mut part[t * c.embd..(t + 1) * c.embd])
+        }
+    } })
+    let inject: Vec<f32> = Vec.with_capacity(n * c.streams)
+    for p in mids { bloody_qwen.math.push_all(mut inject, p.inject.view_of()) }
+    (out, inject)
+}
+
+/// Splits the down projection into the activated low-rank part and the injection strengths.
+priv fn split_low(c: bloody_qwen.model.Config, low: Vec<f32>, cols: u64) -> (Vec<f32>, Vec<f32>) {
+    let n = low.len() / cols
+    let rank = c.mix_rank
+    let inv = 1.0 / c.streams.to_f32()
+    let lo: Vec<f32> = Vec.filled(n * rank, 0.0)
+    let inject: Vec<f32> = []
+    for t in 0..n {
+        for i in 0..rank { lo[t * rank + i] = low[t * cols + i] * inv }
+        for i in rank..cols { inject.push(2.0 * bloody_qwen.math.sigmoid(low[t * cols + i] * inv)) }
+    }
+    bloody_qwen.math.silu_into(mut lo.view_of_mut())
+    (lo, inject)
+}
+
+/// `out += mean over streams of x * sigmoid(gate)`, for one token.
+priv fn gate_streams(c: bloody_qwen.model.Config, x: [f32], gate: [f32], mut out: [f32]) {
+    let inv = 1.0 / c.streams.to_f32()
+    for s in 0..c.streams {
+        let at = s * c.embd
+        bloody_qwen.math.add_gated(x[at..at + c.embd], gate[at..at + c.embd], inv, mut out)
+    }
+}
+
+/// Adds a block's output to every stream, scaled per token and stream.
+priv fn add_to_streams(c: bloody_qwen.model.Config, mut h: Vec<f32>, out: Vec<f32>, inject: Vec<f32>, n: u64) needs { std.tasks.Tasks } {
+    let ov = out.view_of()
+    let iv = inject.view_of()
+    let step = std.num.max(1, n / 16)
+    std.tasks.par_for_chunks_mut<f32>(mut h.view_of_mut(), step * c.streams * c.embd, { i: u64, mut part: [f32] => {
+        for j in 0..part.len() / c.embd {
+            let s = i * step * c.streams + j
+            let t = s / c.streams
+            bloody_qwen.math.axpy(iv[s], ov[t * c.embd..(t + 1) * c.embd], mut part[j * c.embd..(j + 1) * c.embd])
+        }
+    } })
+}
+
+/// Normalizes each `group` values of `x` by themselves. `weight` repeats if shorter than `x`.
+priv fn grouped_norm(mut x: [f32], weight: [f32], group: u64, eps: f32) {
+    for g in 0..x.len() / group {
+        let w = g * group % weight.len()
+        bloody_qwen.math.rms_norm(mut x[g * group..(g + 1) * group], weight[w..w + group], eps)
+    }
+}

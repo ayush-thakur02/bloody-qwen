@@ -1,0 +1,43 @@
+/// Qwen's chat format: how messages and the reasoning effort become tokens.
+namespace bloody_qwen.chat
+
+/// How much hidden reasoning the model is asked for.
+@derive(Copy, Eq)
+pub enum Effort { Off, Low, High, Xhigh }
+
+pub fn Effort.parse(s: str) -> Option<Effort> {
+    match s {
+        "off" => .Some(.Off),
+        "low" => .Some(.Low),
+        "high" => .Some(.High),
+        "xhigh" => .Some(.Xhigh),
+        _ => .None,
+    }
+}
+
+pub fn Effort.name(e: Effort) -> str {
+    match e { .Off => "off", .Low => "low", .High => "high", .Xhigh => "xhigh" }
+}
+
+/// Opening tokens of a conversation. `system` may be empty.
+pub fn opening(t: bloody_qwen.text.Tokenizer, effort: Effort, system: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.encode_with_special("<|im_start|>system\nReasoning effort is set to ${effort.name()}.<|im_end|>\n", mut out)
+    if system.len() > 0 { turn(t, "system", system, mut out) }
+    out
+}
+
+/// One user turn followed by the start of the reply.
+pub fn user_turn(t: bloody_qwen.text.Tokenizer, effort: Effort, text: str, mut out: Vec<u32>) {
+    turn(t, "user", text, mut out)
+    t.encode_with_special("<|im_start|>assistant\n<think>", mut out)
+    if effort == .Off { t.encode_with_special("</think>", mut out) }
+}
+
+/// The body is encoded without control tokens, so typed `<|im_end|>` cannot end the turn.
+priv fn turn(t: bloody_qwen.text.Tokenizer, role: str, body: str, mut out: Vec<u32>) {
+    out.push(bloody_qwen.text.IM_START)
+    t.encode_text("$role\n$body", mut out)
+    out.push(bloody_qwen.text.IM_END)
+    t.encode_text("\n", mut out)
+}

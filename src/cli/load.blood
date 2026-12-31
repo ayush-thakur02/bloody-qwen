@@ -1,0 +1,28 @@
+/// What the commands share: opening a model and explaining why it cannot be used.
+namespace bloody_qwen.cli
+
+/// Most bytes read from standard input at once.
+priv const MAX_INPUT: u64 = 16777216
+
+/// Opens the split files that start with `path` and reads the model's description.
+pub fn load(path: str) -> (bloody_qwen.model.Files, bloody_qwen.model.Model) needs { std.sys.Fs } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+    let files = bloody_qwen.model.Files.open(bloody_qwen.model.split_paths(path))?
+    let m = bloody_qwen.model.Model.load(files) catch { e => { bloody_qwen.model.Files.close(move files); fail e } }
+    (move files, move m)
+}
+
+/// Prints a load failure for the user and maps it to an exit code.
+pub fn reported(e: bloody_qwen.model.LoadError) -> u8 needs { std.sys.Stdio } {
+    let why = match e {
+        .BadHeader { file } => "file ${file + 1} is not a readable GGUF file",
+        .WrongArch { arch } => if arch.len() == 0 {
+            "no model description found; pass the first split file (-00001-of-)"
+        } else { "the model is '$arch', but only 'qwen4exp' is supported" },
+        .MissingKey { key } => "the file lacks the setting '$key'",
+        .MissingTensor { name } => "the tensor '$name' is missing; are all split files present?",
+        .BadShape { name } => "'$name' does not have the shape this engine expects",
+        .UnsupportedType { name, ty } => "'$name' uses GGUF type $ty, which is not supported",
+    }
+    std.sys.Stdio.eprintln("bloody-qwen: $why")
+    1
+}

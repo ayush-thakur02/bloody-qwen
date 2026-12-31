@@ -34,6 +34,7 @@ See [[Architecture/Engine design]] for the code, [[Knowledge/Qwen4-35B-A3B archi
 - [[Knowledge/ADR-001 - Decode every quant type to one kernel]]
 - [[Knowledge/ADR-002 - Separate kernels for one token and for batches]]
 - [[Knowledge/ADR-003 - Keep the conversation in recurrent state]]
+- [[Knowledge/ADR-004 - Interleave batches into 512-bit tiles]]
 
 ## State as of 2026-12-31
 
@@ -43,10 +44,12 @@ See [[Architecture/Engine design]] for the code, [[Knowledge/Qwen4-35B-A3B archi
 
 ## Next steps
 
-- [ ] Speed up prompts; llama.cpp is faster there. Mixture-of-experts takes about 40% of prompt time.
+- [x] Speed up prompts.
+- [ ] Speed up generation. Experts take about 40% of it, mostly codebook lookups in `kernel_one.blood`.
 - [ ] Add software prefetch if a later Blood release exposes it.
 - [ ] Choose a license; the repository has none yet.
 
 ## Recent Activity
 
+- [[Dev Logs/2026-12-31 - Faster prompts and new layout]]
 - [[Dev Logs/2026-12-31 - bloody-qwen]]

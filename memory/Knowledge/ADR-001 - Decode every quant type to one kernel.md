@@ -5,7 +5,7 @@ tags:
   - adr
   - decision
 ai-first: true
-decision: Every GGUF block type decodes to unsigned magnitudes, signs, scales and minimums, then shares one u8 x i8 kernel.
+decision: Every GGUF block type decodes to signed bytes, scales and minimums, then shares the batch kernels.
 status: accepted
 related-projects: ["[[Projects/bloody-qwen]]"]
 applies-when:
@@ -25,7 +25,7 @@ One UD-IQ2_XXS file mixes Q8_0, Q4_K, Q5_K, Q6_K, five IQ types, IQ4_NL and floa
 
 ## Decision
 
-`decode` writes 256 weights as `mag * sign * scale - min`. A single kernel multiplies that by `i8` activations.
+`decode` writes 256 weights as signed 8-bit integers with a scale per 16 and a minimum per 32. Batch kernels multiply that by 8-bit activations. (Until later on 2026-12-31 magnitudes and signs were stored separately.)
 
 ## Consequences
 

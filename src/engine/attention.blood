@@ -1,0 +1,131 @@
+/// Full attention over the groups of tokens that a small index selects: every fourth layer.
+namespace bloody_qwen.engine
+
+/// Attends from each token to the past. Up to `idx_budget * idx_group` tokens that is all of it;
+/// beyond, only the groups [[select_runs]] picks.
+priv fn attention_block(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Attention, mut st: AttentionState, x: Vec<f32>, n: u64, pos: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let hd = c.head_dim
+    let acts = acts_for(x, n, [w.q, w.k, w.v, w.idx_q, w.idx_k])
+    let qg = matmul(files, w.q, acts)
+    let k = matmul(files, w.k, acts)
+    let v = matmul(files, w.v, acts)
+    let iq = matmul(files, w.idx_q, acts)
+    let ik = matmul(files, w.idx_k, acts)
+    let qcols = c.heads * hd * 2
+    let icols = c.idx_heads * c.idx_dim
+    let runs: Vec<Vec<(u64, u64)>> = []
+    for t in 0..n {
+        let p = pos + t
+        let cs = rope_at(c, p)
+        for h in 0..c.heads {
+            let at = t * qcols + h * hd * 2
+            let q = qg.items.slice_mut(at, at + hd)
+            bloody_qwen.math.rms_norm(mut q, w.q_norm.view_of(), c.eps)
+            rotate(mut q, cs.view_of())
+        }
+        for h in 0..c.kv_heads {
+            let at = (t * c.kv_heads + h) * hd
+            let kk = k.items.slice_mut(at, at + hd)
+            bloody_qwen.math.rms_norm(mut kk, w.k_norm.view_of(), c.eps)
+            rotate(mut kk, cs.view_of())
+            bloody_qwen.math.push_all(mut st.k[h], k.view_of()[at..at + hd])
+            bloody_qwen.math.push_all(mut st.v[h], v.view_of()[at..at + hd])
+        }
+        for h in 0..c.idx_heads {
+            let at = t * icols + h * c.idx_dim
+            let q = iq.items.slice_mut(at, at + c.idx_dim)
+            bloody_qwen.math.rms_norm(mut q, w.idx_q_norm.view_of(), c.eps)
+            rotate(mut q, cs.view_of())
+        }
+        bloody_qwen.math.axpy(1.0, ik.view_of()[t * c.idx_dim..(t + 1) * c.idx_dim], mut st.tail.view_of_mut())
+        if (p + 1) % c.idx_group == 0 {
+            let key: Vec<f32> = st.tail.clone()
+            for i in 0..c.idx_dim { key[i] = key[i] / c.idx_group.to_f32(); st.tail[i] = 0.0 }
+            bloody_qwen.math.rms_norm(mut key.view_of_mut(), w.idx_k_norm.view_of(), c.eps)
+            let start = rope_at(c, p + 1 - c.idx_group)
+            rotate(mut key.view_of_mut(), start.view_of())
+            bloody_qwen.math.push_all(mut st.pool, key.view_of())
+        }
+        runs.push(select_runs(c, st.pool.view_of(), iq.view_of()[t * icols..(t + 1) * icols], p))
+    }
+    let y: Vec<f32> = Vec.filled(n * c.heads * hd, 0.0)
+    let qv = qg.view_of()
+    let share = c.heads / c.kv_heads
+    let scale = 1.0 / hd.to_f32().sqrt()
+    let ks = st.k
+    let vs = st.v
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), hd, { j: u64, mut part: [f32] => {
+        let t = j / c.heads
+        let h = j % c.heads
+        let at = t * qcols + h * hd * 2
+        let q = qv[at..at + hd]
+        let kk = ks[h / share].view_of()
+        let vv = vs[h / share].view_of()
+        let score: Vec<f32> = Vec.with_capacity(pos + t + 1)
+        for r in runs[t] {
+            for p in r.0..r.1 { score.push(bloody_qwen.math.dot(q, kk[p * hd..(p + 1) * hd]) * scale) }
+        }
+        bloody_qwen.math.softmax(mut score.view_of_mut())
+        let i: u64 = 0
+        for r in runs[t] {
+            for p in r.0..r.1 { bloody_qwen.math.axpy(score[i], vv[p * hd..(p + 1) * hd], mut part); i += 1 }
+        }
+        bloody_qwen.math.mul_sigmoid(mut part, qv[at + hd..at + 2 * hd])
+    } })
+    matmul(files, w.out, acts_for(y, n, [w.out]))
+}
+
+/// Positions one query may attend to, as `[from, to)` runs: every token while they fit in the
+/// index budget, otherwise the best-scoring complete groups plus the unfinished one.
+pub fn select_runs(c: bloody_qwen.model.Config, pool: [f32], q: [f32], pos: u64) -> Vec<(u64, u64)> {
+    let g = c.idx_group
+    let groups = (pos + 1) / g
+    let budget = c.idx_budget / g
+    if groups <= budget { return [(0, pos + 1)] }
+    let scored: Vec<(f32, u64)> = Vec.with_capacity(groups)
+    for i in 0..groups {
+        let key = pool[i * c.idx_dim..(i + 1) * c.idx_dim]
+        let s: f32 = 0.0
+        for h in 0..c.idx_heads { s += std.f32.max(bloody_qwen.math.dot(q[h * c.idx_dim..(h + 1) * c.idx_dim], key), 0.0) }
+        scored.push((s, i))
+    }
+    // Highest score first, earlier group on ties.
+    scored.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let picked: Vec<u64> = []
+    for i in 0..budget { picked.push(scored[i].1) }
+    picked.sort()
+    let runs: Vec<(u64, u64)> = []
+    let from = picked[0]
+    let prev = from
+    for i in 1..budget {
+        if picked[i] != prev + 1 { runs.push((from * g, (prev + 1) * g)); from = picked[i] }
+        prev = picked[i]
+    }
+    runs.push((from * g, (prev + 1) * g))
+    if groups * g <= pos { runs.push((groups * g, pos + 1)) }
+    runs
+}
+
+/// Cosines then sines of the rotary angles at `pos`.
+priv fn rope_at(c: bloody_qwen.model.Config, pos: u64) -> Vec<f32> {
+    let half = c.rope_dim / 2
+    let out: Vec<f32> = Vec.filled(2 * half, 0.0)
+    for i in 0..half {
+        let inv = 1.0 / c.rope_base.to_f64().pow(2.0 * i.to_f64() / c.rope_dim.to_f64())
+        let a = pos.to_f64() * inv
+        out[i] = a.cos().to_f32()
+        out[half + i] = a.sin().to_f32()
+    }
+    out
+}
+
+/// Rotates the first `rope_dim` values of `x`; the rest pass through.
+priv fn rotate(mut x: [f32], cs: [f32]) {
+    let half = cs.len() / 2
+    for i in 0..half {
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * cs[i] - b * cs[half + i]
+        x[i + half] = b * cs[i] + a * cs[half + i]
+    }
+}

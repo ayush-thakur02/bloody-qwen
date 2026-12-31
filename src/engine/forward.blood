@@ -1,0 +1,54 @@
+/// The forward pass: tokens in, logits of the last one out. Start reading here.
+namespace bloody_qwen.engine
+
+/// Most tokens per call of [[eval]]. Larger batches share weight decoding among more tokens, but
+/// their activations no longer fit in cache.
+pub const MAX_BATCH: u64 = 512
+
+/// Feeds `ids` in batches of at most `batch` and returns the logits after the last one.
+pub fn feed(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: State, ids: Vec<u32>, batch: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let at: u64 = 0
+    let logits: Vec<f32> = []
+    while at < ids.len() {
+        let to = std.num.min(at + batch, ids.len())
+        logits = eval(files, m, mut st, ids.view_of()[at..to], to == ids.len())
+        at = to
+    }
+    logits
+}
+
+/// Runs `tokens` (at most [[MAX_BATCH]]) after everything already in `st` and returns the logits
+/// of the last one, or nothing when `want` is false.
+pub fn eval(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: State, tokens: [u32], want: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let n = tokens.len()
+    let wide = c.streams * c.embd
+    // The residual streams, `[token][stream][embd]`. All start as the token's embedding.
+    let h: Vec<f32> = Vec.with_capacity(n * wide)
+    let row: Vec<f32> = Vec.filled(c.embd, 0.0)
+    for t in 0..n {
+        let id = tokens[t].to_u64()
+        st.tokens.push(tokens[t])
+        bloody_qwen.quant.row_floats(m.embd.ty, m.embd.rows_of(files.data(m.embd.file), id, id + 1), mut row.view_of_mut())
+        for _ in 0..c.streams { bloody_qwen.math.push_all(mut h, row.view_of()) }
+    }
+    for il in 0..c.layers {
+        if il == m.ngram.layer { ngram_block(files, m, mut st, mut h, n) }
+        let layer = m.layers.get_view(il) ?? return []
+        let (x, inject) = mix_streams(files, c, layer.attn_mixer, h, n)
+        let pos = st.pos
+        let y = match layer.mix {
+            .Linear(w) => linear_block(files, c, w, mut st.linear[il], x, n),
+            .Attention(w) => attention_block(files, c, w, mut st.attention[il], x, n, pos),
+        }
+        add_to_streams(c, mut h, y, inject, n)
+        let (x2, inject2) = mix_streams(files, c, layer.ffn_mixer, h, n)
+        add_to_streams(c, mut h, moe_block(files, c, layer.moe, x2, n), inject2, n)
+    }
+    st.pos += n
+    // Only the last token's prediction is of use, so the output layer runs for that one alone.
+    if !want { return [] }
+    let last = h.view_of()[(n - 1) * wide..n * wide].to_vec()
+    let (x, _) = mix_streams(files, c, m.out_mixer, last, 1)
+    matmul(files, m.output, acts_for(x, 1, [m.output]))
+}

@@ -1,0 +1,94 @@
+/// Activations quantized to 8 bits, laid out for the kernel that will use them.
+namespace bloody_qwen.quant
+
+/// Activations quantized to `i8` with one scale per 32 values, `n` rows of `dim`.
+///
+/// Small batches keep plain rows, larger ones [[Tile]]s. Both are ordered by 256-input block first
+/// and token second: a batch product walks them in that order, and row-major storage would put
+/// the same block of every row in the same few cache sets.
+pub struct Acts {
+    pub n: u64
+    pub dim: u64
+    /// Block `k` of row `t` is block `k * n + t` of `q`, `s` and `b`. Empty from [[TILE_MIN]] rows.
+    q: Vec<u8>
+    s: Vec<f32>
+    /// Scaled sum of each 16 quantized values, for the `mn` term.
+    b: Vec<f32>
+    /// One per block of 256 inputs, from [[TILE_MIN]] rows.
+    tiles: Vec<Tile>
+    /// The floats themselves, row by row, when some weights are floats.
+    f: Vec<f32>
+}
+
+/// Quantizes `x` (`n` rows of `dim`, `dim` a multiple of 256) on the calling thread.
+///
+/// `exact` keeps the floats too, which float weight types multiply by.
+pub fn Acts.of(x: [f32], n: u64, dim: u64, exact: bool) -> Acts requires dim % 256 == 0 && x.len == n * dim {
+    let a = Acts.empty(x, n, dim, exact)
+    if n < TILE_MIN { a.fill_rows(x) }
+    else { for k in 0..dim / 256 { a.tiles[k] = Tile.of(x, n, dim, k) } }
+    a
+}
+
+/// [[Acts.of]] on all threads.
+pub fn Acts.par(x: [f32], n: u64, dim: u64, exact: bool) -> Acts needs { std.tasks.Tasks } requires dim % 256 == 0 && x.len == n * dim {
+    let a = Acts.empty(x, n, dim, exact)
+    if n < TILE_MIN { a.fill_rows(x) }
+    else {
+        std.tasks.par_for_chunks_mut<Tile>(mut a.tiles.view_of_mut(), 1, { k: u64, mut part: [Tile] => {
+            part[0] = Tile.of(x, n, dim, k)
+        } })
+    }
+    a
+}
+
+priv fn Acts.empty(x: [f32], n: u64, dim: u64, exact: bool) -> Acts {
+    let tiles: Vec<Tile> = []
+    if n >= TILE_MIN { for _ in 0..dim / 256 { tiles.push(Tile { groups: 0, cells: [] }) } }
+    Acts { n, dim, q: [], s: [], b: [], tiles, f: if exact { x.to_vec() } else { [] } }
+}
+
+/// Fills the plain rows that batches below [[TILE_MIN]] use.
+priv fn Acts.fill_rows(mut a: Acts, x: [f32]) {
+    let n = a.n
+    a.q = Vec.filled(n * a.dim, 0)
+    a.s = Vec.filled(n * a.dim / 32, 0.0)
+    a.b = Vec.filled(n * a.dim / 16, 0.0)
+    for g in 0..n * a.dim / 32 {
+        let block = g / 8
+        let from = block % n * a.dim + block / n * 256 + g % 8 * 32
+        let r = squeeze(x[from..from + 32], mut a.q.items.slice_mut(g * 32, g * 32 + 32))
+        a.s[g] = r.0
+        a.b[g * 2] = r.1
+        a.b[g * 2 + 1] = r.2
+    }
+}
+
+/// Quantizes 32 floats to `i8`. Returns the scale and the scaled sums of both halves.
+@inline(always) @overflow(wrap)
+priv fn squeeze(src: [f32], mut dst: [u8]) -> (f32, f32, f32) {
+    let top = std.simd.f32x8.splat(0.0)
+    for j in 0..4u64 { top = std.simd.f32x8.max(top, std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, j * 8))) }
+    let m = std.simd.f32x8.reduce_max(top)
+    if m <= 0.0 {
+        for i in 0..32u64 { dst[i] = 0 }
+        return (0.0, 0.0, 0.0)
+    }
+    // Adding this rounds to an integer that sits in the low mantissa bits.
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let scale = m / 127.0
+    let inv = std.simd.f32x8.splat(127.0 / m)
+    let sums: [f32; 2] = [0.0; 2]
+    for h in 0..2u64 {
+        let r0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(src, h * 16), inv, magic)
+        let r1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(src, h * 16 + 8), inv, magic)
+        let a0: [f32; 8] = std.simd.f32x8.to_array(r0)
+        let a1: [f32; 8] = std.simd.f32x8.to_array(r1)
+        for i in 0..8u64 {
+            dst[h * 16 + i] = (a0[i].to_bits() & 255).to_u8()
+            dst[h * 16 + 8 + i] = (a1[i].to_bits() & 255).to_u8()
+        }
+        sums[h] = scale * std.simd.f32x8.reduce_add((r0 - magic) + (r1 - magic))
+    }
+    (scale, sums[0], sums[1])
+}

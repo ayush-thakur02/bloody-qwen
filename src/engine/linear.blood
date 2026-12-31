@@ -1,0 +1,80 @@
+/// Gated-delta linear attention: three of every four layers, with a state of fixed size.
+namespace bloody_qwen.engine
+
+/// Projects `x` to queries, keys, values and an output gate, smooths them with a short convolution
+/// over time, runs each head's memory and projects the result back to `embd`.
+priv fn linear_block(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Linear, mut st: LinearState, x: Vec<f32>, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = c.lin_dim
+    let kd = c.lin_k_heads * d
+    let vh = c.lin_v_heads
+    let vd = vh * d
+    let mixed = 2 * kd + vd
+    let acts = acts_for(x, n, [w.qkvz, w.beta_alpha])
+    let qkvz = matmul(files, w.qkvz, acts)
+    let ba = matmul(files, w.beta_alpha, acts)
+    let cols = mixed + vd
+    let past = c.conv - 1
+    let hist: Vec<f32> = Vec.filled((past + n) * mixed, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut hist.view_of_mut(), mixed, { i: u64, mut part: [f32] => {
+        if i < past { bloody_qwen.math.copy(st.conv.view_of()[i * mixed..(i + 1) * mixed], mut part) }
+        else { bloody_qwen.math.copy(qkvz.view_of()[(i - past) * cols..(i - past) * cols + mixed], mut part) }
+    } })
+    let qkv: Vec<f32> = Vec.filled(n * mixed, 0.0)
+    let hv = hist.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut qkv.view_of_mut(), mixed, { t: u64, mut part: [f32] => {
+        bloody_qwen.math.conv4(hv[t * mixed..(t + past + 1) * mixed], w.conv.view_of(), mut part)
+        bloody_qwen.math.silu_into(mut part)
+        for h in 0..2 * c.lin_k_heads { bloody_qwen.math.l2_norm(mut part[h * d..(h + 1) * d], 0.000001) }
+    } })
+    st.conv = hist.view_of()[n * mixed..(n + past) * mixed].to_vec()
+    let beta: Vec<f32> = Vec.filled(n * vh, 0.0)
+    let decay: Vec<f32> = Vec.filled(n * vh, 0.0)
+    for t in 0..n {
+        for i in 0..vh {
+            beta[t * vh + i] = bloody_qwen.math.sigmoid(ba[t * 2 * vh + i])
+            decay[t * vh + i] = (w.a[i] * bloody_qwen.math.softplus(ba[t * 2 * vh + vh + i] + w.dt[i])).exp()
+        }
+    }
+    let qv = qkv.view_of()
+    let bv = beta.view_of()
+    let dv = decay.view_of()
+    let zv = qkvz.view_of()
+    std.tasks.par_for_chunks_mut<Head>(mut st.heads.view_of_mut(), 1, { i: u64, mut part: [Head] => {
+        delta_head(mut part[0], i, n, c, qv, bv, dv)
+        for t in 0..n {
+            let o = part[0].out.items.slice_mut(t * d, (t + 1) * d)
+            bloody_qwen.math.rms_norm(mut o, w.norm.view_of(), c.eps)
+            let z = t * cols + mixed + i * d
+            bloody_qwen.math.mul_sigmoid(mut o, zv[z..z + d])
+        }
+    } })
+    let y: Vec<f32> = Vec.filled(n * vd, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), vd, { t: u64, mut part: [f32] => {
+        for i in 0..vh { bloody_qwen.math.copy(st.heads[i].out.view_of()[t * d..(t + 1) * d], mut part[i * d..(i + 1) * d]) }
+    } })
+    matmul(files, w.out, acts_for(y, n, [w.out]))
+}
+
+/// One value head over the batch: decay, delta-rule write, then read, token by token.
+priv fn delta_head(mut hd: Head, i: u64, n: u64, c: bloody_qwen.model.Config, qkv: [f32], beta: [f32], decay: [f32]) {
+    let d = c.lin_dim
+    let kd = c.lin_k_heads * d
+    let mixed = 2 * kd + c.lin_v_heads * d
+    let kh = i % c.lin_k_heads
+    hd.out = Vec.filled(n * d, 0.0)
+    let root = 1.0 / d.to_f32().sqrt()
+    for t in 0..n {
+        let q = qkv[t * mixed + kh * d..t * mixed + (kh + 1) * d]
+        let k = qkv[t * mixed + kd + kh * d..t * mixed + kd + (kh + 1) * d]
+        let v = qkv[t * mixed + 2 * kd + i * d..t * mixed + 2 * kd + (i + 1) * d]
+        let dec = decay[t * c.lin_v_heads + i]
+        let b = beta[t * c.lin_v_heads + i]
+        for j in 0..d { hd.mem[j] = 0.0 }
+        for r in 0..d { bloody_qwen.math.axpy(k[r] * dec, hd.s.view_of()[r * d..(r + 1) * d], mut hd.mem.view_of_mut()) }
+        for j in 0..d { hd.mem[j] = (v[j] - hd.mem[j]) * b }
+        let out = hd.out.items.slice_mut(t * d, (t + 1) * d)
+        for r in 0..d {
+            bloody_qwen.math.decay_write_read(dec, k[r], q[r] * root, hd.mem.view_of(), mut hd.s.items.slice_mut(r * d, (r + 1) * d), mut out)
+        }
+    }
+}

@@ -1,0 +1,214 @@
+/// Kernel for larger batches: multiplies four weights by 16 tokens with every instruction.
+namespace bloody_qwen.quant
+
+/// Smallest batch that uses tiles; below it their unused lanes cost more than they save.
+pub const TILE_MIN: u64 = 6
+
+/// Tokens multiplied by one instruction in [[tile_block]].
+priv const LANES: u64 = 16
+
+/// 32 consecutive inputs of 16 tokens, interleaved for [[tile_block]].
+///
+/// Aligned to a cache line, because every load in the kernel is one line long.
+@align(64)
+priv struct Cell {
+    /// 8 steps of 16 tokens x 4 inputs, so one instruction multiplies four weights by 16 tokens.
+    /// Values are offset by 128 to be unsigned.
+    u: [u8; 512]
+    /// Scale of each token.
+    s: [f32; 16]
+    /// Scaled sum of each token's 32 quantized values.
+    b: [f32; 16]
+}
+
+/// 256 consecutive inputs of a whole batch: cells ordered by span of 32 inputs, then token group.
+/// Lanes past the last token have scale 0.
+pub struct Tile {
+    groups: u64
+    cells: Vec<Cell>
+}
+
+/// Block `k` of `x`.
+pub fn Tile.of(x: [f32], n: u64, dim: u64, k: u64) -> Tile {
+    let groups = (n + LANES - 1) / LANES
+    let cells: Vec<Cell> = Vec.with_capacity(groups * 8)
+    for _ in 0..groups * 8 { cells.push(Cell { u: [0; 512], s: [0.0; 16], b: [0.0; 16] }) }
+    let q: [u8; 32] = [0; 32]
+    for t in 0..n {
+        let src = x[t * dim + k * 256..t * dim + k * 256 + 256]
+        let lane = t % LANES
+        for g in 0..8u64 {
+            let r = squeeze(src[g * 32..g * 32 + 32], mut q)
+            let at = g * groups + t / LANES
+            cells[at].s[lane] = r.0
+            cells[at].b[lane] = r.1 + r.2
+            for j in 0..8u64 {
+                std.bytes.store_u32_le_slice(mut cells[at].u, j * 64 + lane * 4, std.bytes.load_u32_le(q, j * 4) ^ 0x80808080)
+            }
+        }
+    }
+    Tile { groups, cells }
+}
+
+/// Rows that share one pass over the activations.
+priv const PANEL: u64 = 16
+
+/// Token groups per pass: 64 tokens x 256 inputs take 20 KB, so that two threads on one core can
+/// both keep theirs in its 48 KB first-level cache.
+priv const STRIP: u64 = 4
+
+/// [[mul_rows]] over interleaved activations of `n` tokens.
+///
+/// Rows are taken in panels that walk the activations together, 256 inputs at a time, so those
+/// stay in the first-level cache for the whole panel.
+priv fn mul_rows_tiled(ty: u32, w: [u8], rb: u64, a: Acts, mut out: [f32]) {
+    let n = a.n
+    let groups = (n + LANES - 1) / LANES
+    let bb = block_bytes(ty)
+    let b = Block.new()
+    let rows = out.len() / n
+    let acc: Vec<f32> = Vec.filled(PANEL * STRIP * LANES, 0.0)
+    for part in 0..(rows + PANEL - 1) / PANEL * ((groups + STRIP - 1) / STRIP) {
+        let strips = (groups + STRIP - 1) / STRIP
+        let from = part / strips * PANEL
+        let to = std.num.min(from + PANEL, rows)
+        let g0 = part % strips * STRIP
+        let g1 = std.num.min(g0 + STRIP, groups)
+        let width = (g1 - g0) * LANES
+        let half_last = g1 == groups && (n - 1) % LANES < LANES / 2
+        for i in 0..acc.len() { acc[i] = 0.0 }
+        for k in 0..rb / bb {
+            for r in from..to {
+                let at = r * rb + k * bb
+                decode(ty, w[at..at + bb], mut b)
+                let sum = acc.items.slice_mut((r - from) * width, (r - from + 1) * width)
+                match ty {
+                    Q4_K | Q5_K => tile_block(false, true, b, a.tiles[k], g0, g1, half_last, mut sum),
+                    Q8_0 | IQ2_XXS | IQ3_XXS | IQ4_NL | IQ3_S => tile_block(false, false, b, a.tiles[k], g0, g1, half_last, mut sum),
+                    _ => tile_block(true, false, b, a.tiles[k], g0, g1, half_last, mut sum),
+                }
+            }
+        }
+        let t0 = g0 * LANES
+        for r in from..to {
+            for t in t0..std.num.min(g1 * LANES, n) { out[r * n + t] = acc[(r - from) * width + t - t0] }
+        }
+    }
+}
+
+/// Adds the product of token groups `[from, to)` to `acc`, 16 floats per group.
+///
+/// `split` says that the two halves of a 32-weight span have scales of their own, and `shifted`
+/// that spans have a minimum. Both are constants at every call: the loop over groups is
+/// where a prompt spends most of its time, and it is limited by how many instructions it has.
+/// `half_last` says that at most 8 tokens of the last group are used.
+@inline(always) @overflow(wrap)
+priv fn tile_block(split: bool, shifted: bool, b: Block, a: Tile, from: u64, to: u64, half_last: bool, mut acc: [f32]) {
+    let ones = std.simd.u8x32.splat(1)
+    let zero = std.simd.i32x8.splat(0)
+    let full = if half_last { to - 1 } else { to }
+    for g in 0..8u64 {
+        let cells = a.cells.view_of()[g * a.groups..(g + 1) * a.groups]
+        let ww = b.w[g * 32..g * 32 + 32]
+        // What the +128 on the activations adds, for each half of the span.
+        let sums = std.simd.u8x32.usdot(zero, ones, std.simd.i8x32.load(ww, 0))
+        let c0 = -128 * std.simd.i32x8.reduce_add(sums)
+        let c1: i32 = 0
+        if split {
+            let h = std.simd.i32x8.to_array(sums)
+            c1 = -128 * (h[4] + h[5] + h[6] + h[7])
+            c0 -= c1
+        }
+        let lo = std.simd.f32x8.splat(b.sc[g * 2])
+        let hi = std.simd.f32x8.splat(b.sc[g * 2 + 1])
+        let mn = std.simd.f32x8.splat(b.mn[g])
+        if from < full {
+            let w0 = [four(ww, 0), four(ww, 4), four(ww, 8), four(ww, 12)]
+            let w1 = [four(ww, 16), four(ww, 20), four(ww, 24), four(ww, 28)]
+            let start = std.simd.i32x16.splat(c0)
+            let other = std.simd.i32x16.splat(c1)
+            for t in from..full {
+                let c = cells[t]
+                let y = acc[(t - from) * 16..(t - from) * 16 + 16]
+                let d = steps(start, c, 0, w0)
+                let v = if split {
+                    let p = floats(d)
+                    let q = floats(steps(other, c, 256, w1))
+                    (std.simd.f32x8.fma(p.0, lo, q.0 * hi), std.simd.f32x8.fma(p.1, lo, q.1 * hi))
+                } else {
+                    let p = floats(steps(d, c, 256, w1))
+                    (p.0 * lo, p.1 * lo)
+                }
+                let r0 = std.simd.f32x8.fma(v.0, std.simd.f32x8.load_slice(c.s, 0), std.simd.f32x8.load_slice(y, 0))
+                let r1 = std.simd.f32x8.fma(v.1, std.simd.f32x8.load_slice(c.s, 8), std.simd.f32x8.load_slice(y, 8))
+                if shifted {
+                    r0 = r0 - mn * std.simd.f32x8.load_slice(c.b, 0)
+                    r1 = r1 - mn * std.simd.f32x8.load_slice(c.b, 8)
+                }
+                std.simd.f32x8.store_slice(r0, mut acc, (t - from) * 16)
+                std.simd.f32x8.store_slice(r1, mut acc, (t - from) * 16 + 8)
+            }
+        }
+        if half_last {
+            let c = cells[full]
+            let at = (full - from) * 16
+            let d = steps8(std.simd.i32x8.splat(c0), c, 0, [four8(ww, 0), four8(ww, 4), four8(ww, 8), four8(ww, 12)])
+            let w1 = [four8(ww, 16), four8(ww, 20), four8(ww, 24), four8(ww, 28)]
+            let v = if split {
+                std.simd.f32x8.fma(std.simd.i32x8.to_f32(d), lo, std.simd.i32x8.to_f32(steps8(std.simd.i32x8.splat(c1), c, 256, w1)) * hi)
+            } else {
+                std.simd.i32x8.to_f32(steps8(d, c, 256, w1)) * lo
+            }
+            let r = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(c.s, 0), std.simd.f32x8.load_slice(acc, at))
+            if shifted { r = r - mn * std.simd.f32x8.load_slice(c.b, 0) }
+            std.simd.f32x8.store_slice(r, mut acc, at)
+        }
+    }
+}
+
+/// Four weights repeated for 16 tokens.
+@inline(always)
+priv fn four(w: [u8], at: u64) -> simd<i8, 64> {
+    let v = std.bytes.load_u32_le(w, at)
+    let r: [u32; 16] = [v; 16]
+    let b: [u8; 64] = [0; 64]
+    for i in 0..16u64 { std.bytes.store_u32_le_slice(mut b, i * 4, r[i]) }
+    std.simd.i8x64.load(b, 0)
+}
+
+/// The first 8 tokens' worth of [[four]].
+@inline(always)
+priv fn four8(w: [u8], at: u64) -> simd<i8, 32> {
+    let v = std.bytes.load_u32_le(w, at)
+    let b: [u8; 32] = [0; 32]
+    for i in 0..8u64 { std.bytes.store_u32_le_slice(mut b, i * 4, v) }
+    std.simd.i8x32.load(b, 0)
+}
+
+/// `start + sum(x[j] * w[j])` over four of a cell's steps from `at`, for 16 tokens.
+@inline(always) @overflow(wrap)
+priv fn steps(start: simd<i32, 16>, c: Cell, at: u64, w: [simd<i8, 64>; 4]) -> simd<i32, 16> {
+    let d = std.simd.u8x64.usdot(start, std.simd.u8x64.load(c.u, at), w[0])
+    d = std.simd.u8x64.usdot(d, std.simd.u8x64.load(c.u, at + 64), w[1])
+    d = std.simd.u8x64.usdot(d, std.simd.u8x64.load(c.u, at + 128), w[2])
+    std.simd.u8x64.usdot(d, std.simd.u8x64.load(c.u, at + 192), w[3])
+}
+
+/// [[steps]] for the first 8 tokens.
+@inline(always) @overflow(wrap)
+priv fn steps8(start: simd<i32, 8>, c: Cell, at: u64, w: [simd<i8, 32>; 4]) -> simd<i32, 8> {
+    let d = std.simd.u8x32.usdot(start, std.simd.u8x32.load(c.u, at), w[0])
+    d = std.simd.u8x32.usdot(d, std.simd.u8x32.load(c.u, at + 64), w[1])
+    d = std.simd.u8x32.usdot(d, std.simd.u8x32.load(c.u, at + 128), w[2])
+    std.simd.u8x32.usdot(d, std.simd.u8x32.load(c.u, at + 192), w[3])
+}
+
+/// Both halves of `v` as floats.
+@inline(always)
+priv fn floats(v: simd<i32, 16>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.i32x16.to_array(v)
+    (
+        std.simd.i32x8.to_f32(std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])),
+        std.simd.i32x8.to_f32(std.simd.i32x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])),
+    )
+}

@@ -28,7 +28,7 @@ test "every block type decodes and multiplies like ggml" {
                 assert e < 0.00001 && e > -0.00001
                 norm += want[i] * want[i]
             }
-            let exact = bloody_qwen.nn.dot(want.view_of(), act.view_of())
+            let exact = bloody_qwen.math.dot(want.view_of(), act.view_of())
             let out: Vec<f32> = Vec.filled(1, 0.0)
             mul_rows(ty, raw, acts, mut out.view_of_mut())
             let d = out[0] - exact

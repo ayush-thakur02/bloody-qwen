@@ -1,7 +1,7 @@
 /// Codebook tables of the IQ quant family, as little-endian packed bytes.
 ///
 /// Data taken from ggml (`ggml-common.h` / `ggml-quants.c`), MIT licensed; see THIRD-PARTY-NOTICES.md.
-namespace bloody_qwen.grids
+namespace bloody_qwen.quant.grids
 
 pub const IQ2XXS: [u64; 256] = [
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,

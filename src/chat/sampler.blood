@@ -1,5 +1,5 @@
-/// Picks the next token from logits: temperature, then top-k, then top-p.
-namespace bloody_qwen.sampler
+/// Chooses the next token from the model's logits.
+namespace bloody_qwen.chat
 
 pub struct Sampler {
     /// 0 always takes the best token.
@@ -10,6 +10,7 @@ pub struct Sampler {
     pub rng: std.rand.Rng
 }
 
+/// Draws a token: top-k, then top-p, then by probability. Temperature 0 takes the best token.
 pub fn Sampler.pick(mut s: Sampler, logits: Vec<f32>) -> u32 requires logits.len() > 0 {
     let k: u64 = if s.temperature <= 0.0 { 1 } else if s.top_k == 0 { logits.len() } else { std.num.min(s.top_k, logits.len()) }
     let best = largest(logits, k)

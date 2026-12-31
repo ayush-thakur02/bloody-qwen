@@ -1,0 +1,53 @@
+/// Weight matrix times activations, for a batch of tokens.
+namespace bloody_qwen.engine
+
+/// `x` prepared for multiplying by each of `ws`.
+priv fn acts_for(x: Vec<f32>, n: u64, ws: Vec<bloody_qwen.model.Tensor>) -> bloody_qwen.quant.Acts needs { std.tasks.Tasks } {
+    let exact = false
+    for w in ws { exact = exact || bloody_qwen.quant.is_float(w.ty) }
+    bloody_qwen.quant.Acts.par(x.view_of(), n, ws[0].cols, exact)
+}
+
+/// `out[t * rows + r] = w[r] . acts[t]`, with rows spread over all threads.
+priv fn matmul(files: bloody_qwen.model.Files, w: bloody_qwen.model.Tensor, acts: bloody_qwen.quant.Acts) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = acts.n
+    let rows = w.rows
+    let data = files.data(w.file)
+    let tmp: Vec<f32> = Vec.filled(rows * n, 0.0)
+    let step = std.num.max(16, std.num.min(256, rows / 32))
+    std.tasks.par_for_chunks_mut<f32>(mut tmp.view_of_mut(), step * n, { ci: u64, mut part: [f32] => {
+        let from = ci * step
+        bloody_qwen.quant.mul_rows(w.ty, w.rows_of(data, from, from + part.len() / n), acts, mut part)
+    } })
+    if n == 1 { return tmp }
+    let out: Vec<f32> = Vec.filled(rows * n, 0.0)
+    let src = tmp.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), rows * TURN, { i: u64, mut part: [f32] => {
+        transpose(src, n, i * TURN, rows, mut part)
+    } })
+    out
+}
+
+/// [[matmul]] on the calling thread.
+priv fn matmul_here(files: bloody_qwen.model.Files, w: bloody_qwen.model.Tensor, x: [f32], n: u64) -> Vec<f32> {
+    let tmp: Vec<f32> = Vec.filled(w.rows * n, 0.0)
+    let acts = bloody_qwen.quant.Acts.of(x, n, w.cols, bloody_qwen.quant.is_float(w.ty))
+    bloody_qwen.quant.mul_rows(w.ty, w.rows_of(files.data(w.file), 0, w.rows), acts, mut tmp.view_of_mut())
+    let out: Vec<f32> = Vec.filled(w.rows * n, 0.0)
+    for i in 0..(n + TURN - 1) / TURN {
+        transpose(tmp.view_of(), n, i * TURN, w.rows, mut out.items.slice_mut(i * TURN * w.rows, std.num.min((i + 1) * TURN, n) * w.rows))
+    }
+    out
+}
+
+/// Tokens transposed together: one cache line of `f32`.
+priv const TURN: u64 = 16
+
+/// Transposes columns of `src` (rows of `n`) from `first` on into `out` (rows of `rows`).
+priv fn transpose(src: [f32], n: u64, first: u64, rows: u64, mut out: [f32]) {
+    let k = out.len() / rows
+    for r in 0..rows {
+        let line = src[r * n + first..r * n + first + k]
+        for t in 0..k { out[t * rows + r] = line[t] }
+    }
+}

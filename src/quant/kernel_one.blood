@@ -1,0 +1,159 @@
+/// Kernels for a single token: each decodes weights straight into its dot product.
+namespace bloody_qwen.quant
+
+/// [[mul_rows]] for one token: decoding and multiplying in one pass.
+priv fn mul_rows_one(ty: u32, w: [u8], rb: u64, a: Acts, mut out: [f32]) {
+    let rows = out.len()
+    match ty {
+        Q8_0 => for r in 0..rows { out[r] = q8_row(w[r * rb..(r + 1) * rb], a) },
+        Q4_K => for r in 0..rows { out[r] = q45_row(false, w[r * rb..(r + 1) * rb], a) },
+        Q5_K => for r in 0..rows { out[r] = q45_row(true, w[r * rb..(r + 1) * rb], a) },
+        Q6_K => for r in 0..rows { out[r] = q6_row(w[r * rb..(r + 1) * rb], a) },
+        IQ2_XXS => for r in 0..rows { out[r] = book_row(IQ2_XXS, w[r * rb..(r + 1) * rb], a) },
+        IQ2_XS => for r in 0..rows { out[r] = book_row(IQ2_XS, w[r * rb..(r + 1) * rb], a) },
+        IQ3_XXS => for r in 0..rows { out[r] = book_row(IQ3_XXS, w[r * rb..(r + 1) * rb], a) },
+        IQ3_S => for r in 0..rows { out[r] = book_row(IQ3_S, w[r * rb..(r + 1) * rb], a) },
+        IQ2_S => for r in 0..rows { out[r] = book_row(IQ2_S, w[r * rb..(r + 1) * rb], a) },
+        // IQ4_NL is common only in tables that are looked up, so it has no kernel of its own.
+        _ => mul_rows_few(ty, w, rb, a, mut out),
+    }
+}
+
+/// Dot product of one codebook-quantized row with one activation row, never materializing blocks.
+@inline(always) @overflow(wrap)
+priv fn book_row(ty: u32, w: [u8], a: Acts) -> f32 {
+    let bb = block_bytes(ty)
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    for k in 0..a.dim / 256 {
+        let src = w[k * bb..(k + 1) * bb]
+        let q = a.q.view_of()[k * 256..k * 256 + 256]
+        let s = a.s.view_of()[k * 8..k * 8 + 8]
+        let d = half(src, 0) * book_unit(ty)
+        for g in 0..8u64 {
+            let p = group(ty, src, d, g)
+            let mag = std.simd.u8x32.load(bytes4(p.mag), 0)
+            let m = std.simd.i8x32.load(bytes4(p.sgn), 0)
+            let x = std.simd.i8x32.wrapping_sub(std.simd.i8x32.load(q, g * 32) ^ m, m)
+            let sum = std.simd.i32x8.to_f32(std.simd.u8x32.usdot(zero, mag, x))
+            let lo = p.lo * s[g]
+            let hi = p.hi * s[g]
+            acc = std.simd.f32x8.fma(sum, std.simd.f32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]), acc)
+        }
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// Dot product of one `Q8_0` row with one activation row.
+@overflow(wrap)
+priv fn q8_row(w: [u8], a: Acts) -> f32 {
+    // Two sums, so that consecutive groups do not wait for each other.
+    let even = std.simd.f32x8.splat(0.0)
+    let odd = std.simd.f32x8.splat(0.0)
+    for g in 0..a.dim / 64 {
+        let src = w[g * 68..g * 68 + 68]
+        let x = a.q.view_of()[g * 64..g * 64 + 64]
+        let d0 = std.simd.f32x8.splat(half(src, 0) * a.s[g * 2])
+        let d1 = std.simd.f32x8.splat(half(src, 34) * a.s[g * 2 + 1])
+        even = std.simd.f32x8.fma(signed_dot(src, 2, x, 0), d0, even)
+        odd = std.simd.f32x8.fma(signed_dot(src, 36, x, 32), d1, odd)
+    }
+    std.simd.f32x8.reduce_add(even + odd)
+}
+
+/// Lane sums of 32 signed weights times 32 signed activations.
+@inline(always) @overflow(wrap)
+priv fn signed_dot(w: [u8], at: u64, q: [u8], qat: u64) -> simd<f32, 8> {
+    let zi = std.simd.i8x32.splat(0)
+    let zu = std.simd.u8x32.splat(0)
+    let wu = std.simd.u8x32.load(w, at)
+    let neg = std.simd.i8x32.load(w, at) < zi
+    let x = std.simd.i8x32.load(q, qat)
+    std.simd.i32x8.to_f32(std.simd.u8x32.usdot(
+        std.simd.i32x8.splat(0), std.simd.u8x32.select(neg, std.simd.u8x32.wrapping_sub(zu, wu), wu),
+        std.simd.i8x32.select(neg, std.simd.i8x32.wrapping_sub(zi, x), x),
+    ))
+}
+
+/// Dot product of one `Q4_K` or `Q5_K` row with one activation row.
+@inline(always) @overflow(wrap)
+priv fn q45_row(five: bool, w: [u8], a: Acts) -> f32 {
+    let bb: u64 = if five { 176 } else { 144 }
+    let qs: u64 = if five { 48 } else { 16 }
+    let lo4 = std.simd.u8x32.splat(15)
+    let sixteen = std.simd.u8x32.splat(16)
+    let zu = std.simd.u8x32.splat(0)
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    let shift: f32 = 0.0
+    for k in 0..a.dim / 256 {
+        let src = w[k * bb..(k + 1) * bb]
+        let q = a.q.view_of()[k * 256..k * 256 + 256]
+        let s = a.s.view_of()[k * 8..k * 8 + 8]
+        let bs = a.b.view_of()[k * 16..k * 16 + 16]
+        let d = half(src, 0)
+        let u = [std.bytes.load_u32_le(src, 4), std.bytes.load_u32_le(src, 8), std.bytes.load_u32_le(src, 12)]
+        // The 6-bit scales and mins of four groups at a time, one per byte.
+        let sc = [u[0] & 0x3f3f3f3f, (u[2] & 0x0f0f0f0f) | ((u[0] >> 2) & 0x30303030)]
+        let mi = [u[1] & 0x3f3f3f3f, ((u[2] >> 4) & 0x0f0f0f0f) | ((u[1] >> 2) & 0x30303030)]
+        let mins: f32 = 0.0
+        for j in 0..4u64 {
+            let raw = std.simd.u8x32.load(src, qs + j * 32)
+            for half_of in 0..2u64 {
+                let g = j * 2 + half_of
+                let v = if half_of == 0 { raw & lo4 } else { (raw >> 4) & lo4 }
+                if five {
+                    let h = std.simd.u8x32.load(src, 16) & std.simd.u8x32.splat(1u8 << g.to_u8())
+                    v = v | std.simd.u8x32.select(h == zu, zu, sixteen)
+                }
+                let by = ((g % 4) * 8).to_u32()
+                let f = d * ((sc[g / 4] >> by) & 255).to_f32() * s[g]
+                let dot = std.simd.u8x32.usdot(zero, v, std.simd.i8x32.load(q, g * 32))
+                acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(dot), std.simd.f32x8.splat(f), acc)
+                mins += ((mi[g / 4] >> by) & 255).to_f32() * (bs[g * 2] + bs[g * 2 + 1])
+            }
+        }
+        shift += half(src, 2) * mins
+    }
+    std.simd.f32x8.reduce_add(acc) - shift
+}
+
+/// Dot product of one `Q6_K` row with one activation row.
+@overflow(wrap)
+priv fn q6_row(w: [u8], a: Acts) -> f32 {
+    let lo4 = std.simd.u8x32.splat(15)
+    let top2 = std.simd.u8x32.splat(48)
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    let shift: f32 = 0.0
+    for k in 0..a.dim / 256 {
+        let src = w[k * 210..(k + 1) * 210]
+        let q = a.q.view_of()[k * 256..k * 256 + 256]
+        let s = a.s.view_of()[k * 8..k * 8 + 8]
+        let bs = a.b.view_of()[k * 16..k * 16 + 16]
+        let d = half(src, 208)
+        let mins: f32 = 0.0
+        for j in 0..2u64 {
+            let h = std.simd.u8x32.load(src, 128 + j * 32)
+            let r0 = std.simd.u8x32.load(src, j * 64)
+            let r1 = std.simd.u8x32.load(src, j * 64 + 32)
+            let v = [
+                (r0 & lo4) | ((h << 4) & top2), (r1 & lo4) | ((h << 2) & top2),
+                ((r0 >> 4) & lo4) | (h & top2), ((r1 >> 4) & lo4) | ((h >> 2) & top2),
+            ]
+            for l in 0..4u64 {
+                let g = j * 4 + l
+                let s0 = signed8(src[192 + g * 2])
+                let s1 = signed8(src[193 + g * 2])
+                let f = d * s[g]
+                let lo = s0 * f
+                let hi = s1 * f
+                let dot = std.simd.u8x32.usdot(zero, v[l], std.simd.i8x32.load(q, g * 32))
+                acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(dot), std.simd.f32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]), acc)
+                mins += s0 * bs[g * 2] + s1 * bs[g * 2 + 1]
+            }
+        }
+        shift += d * 32.0 * mins
+    }
+    std.simd.f32x8.reduce_add(acc) - shift
+}

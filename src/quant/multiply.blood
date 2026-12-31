@@ -1,0 +1,45 @@
+/// Weight rows times activations. [[mul_rows]] picks a kernel by weight type and batch size.
+namespace bloody_qwen.quant
+
+/// Multiplies consecutive weight rows by all activation rows: `out[r * n + t] = w[r] . a[t]`.
+///
+/// `w` starts at the first row and `out.len / n` rows are computed.
+pub fn mul_rows(ty: u32, w: [u8], a: Acts, mut out: [f32]) {
+    let n = a.n
+    let rows = out.len() / n
+    let rb = block_bytes(ty) * (a.dim / 256)
+    let step = std.num.max(1, WINDOW / rb)
+    let r: u64 = 0
+    while r < rows {
+        let to = std.num.min(r + step, rows)
+        let part = w[r * rb..to * rb]
+        pull(part)
+        if is_float(ty) { mul_rows_float(ty, part, rb, a, mut out[r * n..to * n]) }
+        else if n == 1 { mul_rows_one(ty, part, rb, a, mut out[r * n..to * n]) }
+        else if n < TILE_MIN { mul_rows_few(ty, part, rb, a, mut out[r * n..to * n]) }
+        else { mul_rows_tiled(ty, part, rb, a, mut out[r * n..to * n]) }
+        r = to
+    }
+}
+
+/// Bytes of weights brought into cache ahead of decoding.
+priv const WINDOW: u64 = 16384
+
+/// Loads one word per cache line of `w`. Decoding is too sparse in loads for the hardware to keep
+/// many misses in flight; this loop overlaps them, which about doubles throughput on cold weights.
+@overflow(wrap)
+priv fn pull(w: [u8]) {
+    let sum: u64 = 0
+    for i in 0..w.len() / 64 { sum += std.bytes.load_u64_le(w, i * 64) }
+    let _ = std.u64.black_box(sum)
+}
+
+/// [[mul_rows]] for weights stored as floats.
+priv fn mul_rows_float(ty: u32, w: [u8], rb: u64, a: Acts, mut out: [f32]) {
+    let n = a.n
+    let row: Vec<f32> = Vec.filled(a.dim, 0.0)
+    for r in 0..out.len() / n {
+        row_floats(ty, w[r * rb..(r + 1) * rb], mut row.view_of_mut())
+        for t in 0..n { out[r * n + t] = bloody_qwen.math.dot(row.view_of(), a.f.view_of()[t * a.dim..(t + 1) * a.dim]) }
+    }
+}

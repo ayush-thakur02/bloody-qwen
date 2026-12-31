@@ -1,0 +1,79 @@
+/// The `bloody-qwen` command line: what each command accepts, and which exit code a failure gets.
+namespace bloody_qwen
+
+/// The commands and their options. The texts here are what `--help` prints.
+@derive(cli.Command)
+@cli.Command(name: "bloody-qwen", about: "Run Qwen4-35B-A3B on the CPU")
+pub enum Command {
+    /// Answer one prompt, or hold a conversation read from standard input.
+    @cli.Command(help: "Answer --prompt, or chat over standard input when it is absent")
+    Chat {
+        @cli.Command(value_name: "GGUF", help: "First model file")
+        model: str,
+        @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "Answer this and exit")
+        prompt: Option<str>,
+        @cli.Command(value_name: "TEXT", default: "", help: "System message")
+        system: str,
+        @cli.Command(value_name: "LEVEL", default: "off", help: "Reasoning effort: off, low, high or xhigh")
+        think: str,
+        @cli.Command(help: "Continue --prompt as plain text, without the chat format")
+        raw: bool,
+        @cli.Command(short: "n", value_name: "N", default: "1024", help: "Most tokens per reply")
+        limit: u64,
+        @cli.Command(value_name: "T", default: "1.0", help: "Sampling temperature; 0 always takes the best token")
+        temp: f32,
+        @cli.Command(value_name: "K", default: "20", help: "Sample among the K best tokens; 0 for all")
+        top_k: u64,
+        @cli.Command(value_name: "P", default: "0.95", help: "Sample within this much probability mass")
+        top_p: f32,
+        @cli.Command(last_wins: true, value_name: "N", help: "Random seed (default: from the clock)")
+        seed: Option<u64>,
+    },
+    /// Print the ten most likely next tokens of a greedy run over raw token ids, for comparing engines.
+    @cli.Command(help: "Greedy run over raw token ids, printing top-10 log-probabilities")
+    Eval {
+        @cli.Command(value_name: "GGUF", help: "First model file")
+        model: str,
+        @cli.Command(value_name: "IDS", help: "Comma-separated token ids")
+        tokens: str,
+        @cli.Command(short: "n", default: "1", help: "Tokens to generate")
+        count: u64,
+        @cli.Command(value_name: "IDS", default: "", help: "Feed these ids after the prompt instead of the best ones")
+        follow: str,
+        @cli.Command(default: "512", help: "Prompt tokens per batch, at most 512")
+        batch: u64,
+    },
+    /// Print the token ids of standard input, one line of ids per call.
+    @cli.Command(help: "Print the token ids of standard input")
+    Tokenize {
+        @cli.Command(value_name: "GGUF", help: "First model file")
+        model: str,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cmd = cli.parse<Command>(std.os.args()) catch { u => return cli.report(u) }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            match cmd {
+                .Chat { model: path, prompt, system, think, raw, limit, temp, top_k, top_p, seed } => {
+                    let .Some(effort) = bloody_qwen.chat.Effort.parse(think) else {
+                        std.sys.Stdio.eprintln("bloody-qwen: --think takes off, low, high or xhigh")
+                        return 2
+                    }
+                    if raw && prompt is .None { std.sys.Stdio.eprintln("bloody-qwen: --raw needs --prompt"); return 2 }
+                    let rng = std.rand.seeded(seed ?? std.perf.now_ns())
+                    let pick = bloody_qwen.chat.Sampler { temperature: temp, top_k, top_p, rng }
+                    bloody_qwen.cli.run_chat(path, bloody_qwen.cli.Talk { prompt, system, effort, raw, limit }, mut pick)?
+                }
+                .Eval { model: path, tokens, follow, count, batch } => bloody_qwen.cli.run_eval(path, tokens, follow, count, batch)?,
+                .Tokenize { model: path } => bloody_qwen.cli.run_tokenize(path)?,
+            }
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloody-qwen: $path: $kind"); 1 },
+            bloody_qwen.cli.BadIds { text } => { std.sys.Stdio.eprintln("bloody-qwen: '$text' is not a token id of this model"); 2 },
+            e => bloody_qwen.cli.reported(e),
+        }
+    }
+}

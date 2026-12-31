@@ -27,13 +27,13 @@ This note records how bloody-qwen was compared with llama.cpp and what came out.
 2. Run `bloody-qwen eval --tokens <prompt ids> --follow <llama.cpp's output ids> -n <steps>`.
 3. Compare the best token at each step, then log-probabilities of likely tokens.
 
-The scripts lived in a temporary directory and are not in the repository.
+`scripts/verify/compare.py` does steps 2 and 3 with recorded llama.cpp output from `testdata/reference/`; `docs/testing.md` explains it.
 
 ## Results (as of 2026-12-31, llama.cpp f1abd29)
 
-- Best token equal in 132 of 133 steps over five cases. The miss was a tie within 0.025.
+- Best token equal in 133 of 133 steps over five cases with the tiled kernels. The first version had 132; its miss was a tie within 0.025.
 - One case has 2588 prompt tokens, so it exercises sparse attention.
 - Tokenizer: 76,372 of 76,372 ids equal on mixed fuzz text. Pass `--no-escape` to `llama-tokenize`, or it rewrites `\n` in the file.
-- Generation 4.2 tokens/s against 4.4. Prompts 15.7 against 27.8. llama.cpp loads part of the weights into an AMX buffer on this CPU; that this explains the gap is likely but was not isolated (confidence: medium).
+- Speed, medians of four alternating rounds with a 512-token prompt: prompts 29.7 tokens/s (first version 17.5, llama.cpp 33.4), generation 4.0 (4.4 and 4.8). Generation alone was equal in both versions. llama.cpp loads part of the weights into an AMX buffer on this CPU; that this explains the gap is likely but was not isolated (confidence: medium).
 
 See [[Debugging/Tail logprobs differ between batch sizes]] before worrying about unlikely tokens. Part of [[Projects/bloody-qwen]].

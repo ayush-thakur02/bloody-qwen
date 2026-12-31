@@ -1,5 +1,5 @@
 /// Float kernels: SIMD `exp`/`sigmoid`/`silu`, RMS norm, softmax, dot products and axpy.
-namespace bloody_qwen.nn
+namespace bloody_qwen.math
 
 priv const ROUND_MAGIC: f32 = 12582912.0
 priv const LOG2E: f32 = 1.4426950408889634

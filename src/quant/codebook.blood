@@ -1,0 +1,224 @@
+/// Decoding of the IQ types, whose weights are entries of fixed codebooks with separate signs.
+namespace bloody_qwen.quant
+
+/// The four 8-byte codebook entries and sign masks of 32 weights.
+@derive(Copy)
+priv struct Group {
+    mag: [u64; 4]
+    sgn: [u64; 4]
+    lo: f32
+    hi: f32
+}
+
+@inline(always)
+priv fn group(ty: u32, src: [u8], d: f32, g: u64) -> Group {
+    match ty {
+        IQ2_XXS => {
+            let w = std.bytes.load_u64_le(src, 2 + g * 8)
+            let f = d * (2 * (w >> 60) + 1).to_f32()
+            Group {
+                mag: [
+                    bloody_qwen.quant.grids.IQ2XXS[w & 255], bloody_qwen.quant.grids.IQ2XXS[(w >> 8) & 255],
+                    bloody_qwen.quant.grids.IQ2XXS[(w >> 16) & 255], bloody_qwen.quant.grids.IQ2XXS[(w >> 24) & 255],
+                ],
+                sgn: [SIGN7[(w >> 32) & 127], SIGN7[(w >> 39) & 127], SIGN7[(w >> 46) & 127], SIGN7[(w >> 53) & 127]],
+                lo: f, hi: f,
+            }
+        }
+        IQ2_XS => {
+            let w = std.bytes.load_u64_le(src, 2 + g * 8)
+            let sc = src[66 + g].to_u64()
+            Group {
+                mag: [
+                    bloody_qwen.quant.grids.IQ2XS[w & 511], bloody_qwen.quant.grids.IQ2XS[(w >> 16) & 511],
+                    bloody_qwen.quant.grids.IQ2XS[(w >> 32) & 511], bloody_qwen.quant.grids.IQ2XS[(w >> 48) & 511],
+                ],
+                sgn: [SIGN7[(w >> 9) & 127], SIGN7[(w >> 25) & 127], SIGN7[(w >> 41) & 127], SIGN7[(w >> 57) & 127]],
+                lo: d * (2 * (sc & 15) + 1).to_f32(), hi: d * (2 * (sc >> 4) + 1).to_f32(),
+            }
+        }
+        IQ3_XXS => {
+            let q = std.bytes.load_u64_le(src, 2 + g * 8)
+            let s = std.bytes.load_u32_le(src, 66 + g * 4).to_u64()
+            let f = d * (2 * (s >> 28) + 1).to_f32()
+            Group {
+                mag: [iq3_pair(q), iq3_pair(q >> 16), iq3_pair(q >> 32), iq3_pair(q >> 48)],
+                sgn: [SIGN7[s & 127], SIGN7[(s >> 7) & 127], SIGN7[(s >> 14) & 127], SIGN7[(s >> 21) & 127]],
+                lo: f, hi: f,
+            }
+        }
+        IQ3_S => {
+            let q = std.bytes.load_u64_le(src, 2 + g * 8)
+            let h = src[66 + g].to_u64()
+            let sb = src[106 + g / 2].to_u64()
+            let f = d * (2 * (if g % 2 == 0 { sb & 15 } else { sb >> 4 }) + 1).to_f32()
+            let s = std.bytes.load_u32_le(src, 74 + g * 4).to_u64()
+            Group {
+                mag: [iq3s_pair(q, h), iq3s_pair(q >> 16, h >> 2), iq3s_pair(q >> 32, h >> 4), iq3s_pair(q >> 48, h >> 6)],
+                sgn: [spread(s & 255), spread((s >> 8) & 255), spread((s >> 16) & 255), spread(s >> 24)],
+                lo: f, hi: f,
+            }
+        }
+        _ => {
+            let q = std.bytes.load_u32_le(src, 2 + g * 4).to_u64()
+            let h = src[66 + g].to_u64()
+            let sc = src[74 + g].to_u64()
+            let s = std.bytes.load_u32_le(src, 34 + g * 4).to_u64()
+            Group {
+                mag: [
+                    bloody_qwen.quant.grids.IQ2S[(q & 255) | ((h & 3) << 8)], bloody_qwen.quant.grids.IQ2S[((q >> 8) & 255) | (((h >> 2) & 3) << 8)],
+                    bloody_qwen.quant.grids.IQ2S[((q >> 16) & 255) | (((h >> 4) & 3) << 8)], bloody_qwen.quant.grids.IQ2S[(q >> 24) | (((h >> 6) & 3) << 8)],
+                ],
+                sgn: [spread(s & 255), spread((s >> 8) & 255), spread((s >> 16) & 255), spread(s >> 24)],
+                lo: d * (2 * (sc & 15) + 1).to_f32(), hi: d * (2 * (sc >> 4) + 1).to_f32(),
+            }
+        }
+    }
+}
+
+/// The codebook types: `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS` and `IQ3_S`.
+@inline(always)
+priv fn book(ty: u32, src: [u8], mut b: Block) {
+    let d = half(src, 0) * book_unit(ty)
+    for g in 0..8u64 {
+        let p = group(ty, src, d, g)
+        put(mut b.w, g, p.mag, p.sgn)
+        b.sc[g * 2] = p.lo
+        b.sc[g * 2 + 1] = p.hi
+    }
+}
+
+@inline(always)
+priv fn book_unit(ty: u32) -> f32 { match ty { IQ3_S => 1.0, IQ3_XXS => 0.25, _ => 0.125 } }
+
+@inline(always)
+priv fn iq3_pair(p: u64) -> u64 {
+    bloody_qwen.quant.grids.IQ3XXS[p & 255].to_u64() | (bloody_qwen.quant.grids.IQ3XXS[(p >> 8) & 255].to_u64() << 32)
+}
+
+@inline(always)
+priv fn iq3s_pair(p: u64, h: u64) -> u64 {
+    let lo = bloody_qwen.quant.grids.IQ3S[(p & 255) | ((h & 1) << 8)].to_u64()
+    lo | (bloody_qwen.quant.grids.IQ3S[((p >> 8) & 255) | (((h >> 1) & 1) << 8)].to_u64() << 32)
+}
+
+@inline(always)
+priv fn bytes4(x: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.simd.u64x4.store(std.simd.u64x4.from_array(x), mut out, 0)
+    out
+}
+
+/// Stores 32 codebook magnitudes with their sign masks applied.
+@inline(always) @overflow(wrap)
+priv fn put(mut dst: [u8; 256], g: u64, mag: [u64; 4], sgn: [u64; 4]) {
+    let m = std.simd.i8x32.load(bytes4(sgn), 0)
+    std.simd.i8x32.store(std.simd.i8x32.wrapping_sub(std.simd.i8x32.load(bytes4(mag), 0) ^ m, m), mut dst, g * 32)
+}
+
+@inline(always)
+pub fn spread(bits: u64) -> u64 { SPREAD[bits & 255] }
+
+/// `SPREAD[v]`: bit `i` of `v` widened to byte `i` as `0x00` or `0xFF`.
+priv const SPREAD: [u64; 256] = [
+    0x0000000000000000, 0x00000000000000ff, 0x000000000000ff00, 0x000000000000ffff,
+    0x0000000000ff0000, 0x0000000000ff00ff, 0x0000000000ffff00, 0x0000000000ffffff,
+    0x00000000ff000000, 0x00000000ff0000ff, 0x00000000ff00ff00, 0x00000000ff00ffff,
+    0x00000000ffff0000, 0x00000000ffff00ff, 0x00000000ffffff00, 0x00000000ffffffff,
+    0x000000ff00000000, 0x000000ff000000ff, 0x000000ff0000ff00, 0x000000ff0000ffff,
+    0x000000ff00ff0000, 0x000000ff00ff00ff, 0x000000ff00ffff00, 0x000000ff00ffffff,
+    0x000000ffff000000, 0x000000ffff0000ff, 0x000000ffff00ff00, 0x000000ffff00ffff,
+    0x000000ffffff0000, 0x000000ffffff00ff, 0x000000ffffffff00, 0x000000ffffffffff,
+    0x0000ff0000000000, 0x0000ff00000000ff, 0x0000ff000000ff00, 0x0000ff000000ffff,
+    0x0000ff0000ff0000, 0x0000ff0000ff00ff, 0x0000ff0000ffff00, 0x0000ff0000ffffff,
+    0x0000ff00ff000000, 0x0000ff00ff0000ff, 0x0000ff00ff00ff00, 0x0000ff00ff00ffff,
+    0x0000ff00ffff0000, 0x0000ff00ffff00ff, 0x0000ff00ffffff00, 0x0000ff00ffffffff,
+    0x0000ffff00000000, 0x0000ffff000000ff, 0x0000ffff0000ff00, 0x0000ffff0000ffff,
+    0x0000ffff00ff0000, 0x0000ffff00ff00ff, 0x0000ffff00ffff00, 0x0000ffff00ffffff,
+    0x0000ffffff000000, 0x0000ffffff0000ff, 0x0000ffffff00ff00, 0x0000ffffff00ffff,
+    0x0000ffffffff0000, 0x0000ffffffff00ff, 0x0000ffffffffff00, 0x0000ffffffffffff,
+    0x00ff000000000000, 0x00ff0000000000ff, 0x00ff00000000ff00, 0x00ff00000000ffff,
+    0x00ff000000ff0000, 0x00ff000000ff00ff, 0x00ff000000ffff00, 0x00ff000000ffffff,
+    0x00ff0000ff000000, 0x00ff0000ff0000ff, 0x00ff0000ff00ff00, 0x00ff0000ff00ffff,
+    0x00ff0000ffff0000, 0x00ff0000ffff00ff, 0x00ff0000ffffff00, 0x00ff0000ffffffff,
+    0x00ff00ff00000000, 0x00ff00ff000000ff, 0x00ff00ff0000ff00, 0x00ff00ff0000ffff,
+    0x00ff00ff00ff0000, 0x00ff00ff00ff00ff, 0x00ff00ff00ffff00, 0x00ff00ff00ffffff,
+    0x00ff00ffff000000, 0x00ff00ffff0000ff, 0x00ff00ffff00ff00, 0x00ff00ffff00ffff,
+    0x00ff00ffffff0000, 0x00ff00ffffff00ff, 0x00ff00ffffffff00, 0x00ff00ffffffffff,
+    0x00ffff0000000000, 0x00ffff00000000ff, 0x00ffff000000ff00, 0x00ffff000000ffff,
+    0x00ffff0000ff0000, 0x00ffff0000ff00ff, 0x00ffff0000ffff00, 0x00ffff0000ffffff,
+    0x00ffff00ff000000, 0x00ffff00ff0000ff, 0x00ffff00ff00ff00, 0x00ffff00ff00ffff,
+    0x00ffff00ffff0000, 0x00ffff00ffff00ff, 0x00ffff00ffffff00, 0x00ffff00ffffffff,
+    0x00ffffff00000000, 0x00ffffff000000ff, 0x00ffffff0000ff00, 0x00ffffff0000ffff,
+    0x00ffffff00ff0000, 0x00ffffff00ff00ff, 0x00ffffff00ffff00, 0x00ffffff00ffffff,
+    0x00ffffffff000000, 0x00ffffffff0000ff, 0x00ffffffff00ff00, 0x00ffffffff00ffff,
+    0x00ffffffffff0000, 0x00ffffffffff00ff, 0x00ffffffffffff00, 0x00ffffffffffffff,
+    0xff00000000000000, 0xff000000000000ff, 0xff0000000000ff00, 0xff0000000000ffff,
+    0xff00000000ff0000, 0xff00000000ff00ff, 0xff00000000ffff00, 0xff00000000ffffff,
+    0xff000000ff000000, 0xff000000ff0000ff, 0xff000000ff00ff00, 0xff000000ff00ffff,
+    0xff000000ffff0000, 0xff000000ffff00ff, 0xff000000ffffff00, 0xff000000ffffffff,
+    0xff0000ff00000000, 0xff0000ff000000ff, 0xff0000ff0000ff00, 0xff0000ff0000ffff,
+    0xff0000ff00ff0000, 0xff0000ff00ff00ff, 0xff0000ff00ffff00, 0xff0000ff00ffffff,
+    0xff0000ffff000000, 0xff0000ffff0000ff, 0xff0000ffff00ff00, 0xff0000ffff00ffff,
+    0xff0000ffffff0000, 0xff0000ffffff00ff, 0xff0000ffffffff00, 0xff0000ffffffffff,
+    0xff00ff0000000000, 0xff00ff00000000ff, 0xff00ff000000ff00, 0xff00ff000000ffff,
+    0xff00ff0000ff0000, 0xff00ff0000ff00ff, 0xff00ff0000ffff00, 0xff00ff0000ffffff,
+    0xff00ff00ff000000, 0xff00ff00ff0000ff, 0xff00ff00ff00ff00, 0xff00ff00ff00ffff,
+    0xff00ff00ffff0000, 0xff00ff00ffff00ff, 0xff00ff00ffffff00, 0xff00ff00ffffffff,
+    0xff00ffff00000000, 0xff00ffff000000ff, 0xff00ffff0000ff00, 0xff00ffff0000ffff,
+    0xff00ffff00ff0000, 0xff00ffff00ff00ff, 0xff00ffff00ffff00, 0xff00ffff00ffffff,
+    0xff00ffffff000000, 0xff00ffffff0000ff, 0xff00ffffff00ff00, 0xff00ffffff00ffff,
+    0xff00ffffffff0000, 0xff00ffffffff00ff, 0xff00ffffffffff00, 0xff00ffffffffffff,
+    0xffff000000000000, 0xffff0000000000ff, 0xffff00000000ff00, 0xffff00000000ffff,
+    0xffff000000ff0000, 0xffff000000ff00ff, 0xffff000000ffff00, 0xffff000000ffffff,
+    0xffff0000ff000000, 0xffff0000ff0000ff, 0xffff0000ff00ff00, 0xffff0000ff00ffff,
+    0xffff0000ffff0000, 0xffff0000ffff00ff, 0xffff0000ffffff00, 0xffff0000ffffffff,
+    0xffff00ff00000000, 0xffff00ff000000ff, 0xffff00ff0000ff00, 0xffff00ff0000ffff,
+    0xffff00ff00ff0000, 0xffff00ff00ff00ff, 0xffff00ff00ffff00, 0xffff00ff00ffffff,
+    0xffff00ffff000000, 0xffff00ffff0000ff, 0xffff00ffff00ff00, 0xffff00ffff00ffff,
+    0xffff00ffffff0000, 0xffff00ffffff00ff, 0xffff00ffffffff00, 0xffff00ffffffffff,
+    0xffffff0000000000, 0xffffff00000000ff, 0xffffff000000ff00, 0xffffff000000ffff,
+    0xffffff0000ff0000, 0xffffff0000ff00ff, 0xffffff0000ffff00, 0xffffff0000ffffff,
+    0xffffff00ff000000, 0xffffff00ff0000ff, 0xffffff00ff00ff00, 0xffffff00ff00ffff,
+    0xffffff00ffff0000, 0xffffff00ffff00ff, 0xffffff00ffffff00, 0xffffff00ffffffff,
+    0xffffffff00000000, 0xffffffff000000ff, 0xffffffff0000ff00, 0xffffffff0000ffff,
+    0xffffffff00ff0000, 0xffffffff00ff00ff, 0xffffffff00ffff00, 0xffffffff00ffffff,
+    0xffffffffff000000, 0xffffffffff0000ff, 0xffffffffff00ff00, 0xffffffffff00ffff,
+    0xffffffffffff0000, 0xffffffffffff00ff, 0xffffffffffffff00, 0xffffffffffffffff,
+]
+
+/// `SIGN7[v]`: the seven bits of `v` and their even-parity eighth, each widened to `0x00`/`0xFF`.
+priv const SIGN7: [u64; 128] = [
+    0x0000000000000000, 0xff000000000000ff, 0xff0000000000ff00, 0x000000000000ffff,
+    0xff00000000ff0000, 0x0000000000ff00ff, 0x0000000000ffff00, 0xff00000000ffffff,
+    0xff000000ff000000, 0x00000000ff0000ff, 0x00000000ff00ff00, 0xff000000ff00ffff,
+    0x00000000ffff0000, 0xff000000ffff00ff, 0xff000000ffffff00, 0x00000000ffffffff,
+    0xff0000ff00000000, 0x000000ff000000ff, 0x000000ff0000ff00, 0xff0000ff0000ffff,
+    0x000000ff00ff0000, 0xff0000ff00ff00ff, 0xff0000ff00ffff00, 0x000000ff00ffffff,
+    0x000000ffff000000, 0xff0000ffff0000ff, 0xff0000ffff00ff00, 0x000000ffff00ffff,
+    0xff0000ffffff0000, 0x000000ffffff00ff, 0x000000ffffffff00, 0xff0000ffffffffff,
+    0xff00ff0000000000, 0x0000ff00000000ff, 0x0000ff000000ff00, 0xff00ff000000ffff,
+    0x0000ff0000ff0000, 0xff00ff0000ff00ff, 0xff00ff0000ffff00, 0x0000ff0000ffffff,
+    0x0000ff00ff000000, 0xff00ff00ff0000ff, 0xff00ff00ff00ff00, 0x0000ff00ff00ffff,
+    0xff00ff00ffff0000, 0x0000ff00ffff00ff, 0x0000ff00ffffff00, 0xff00ff00ffffffff,
+    0x0000ffff00000000, 0xff00ffff000000ff, 0xff00ffff0000ff00, 0x0000ffff0000ffff,
+    0xff00ffff00ff0000, 0x0000ffff00ff00ff, 0x0000ffff00ffff00, 0xff00ffff00ffffff,
+    0xff00ffffff000000, 0x0000ffffff0000ff, 0x0000ffffff00ff00, 0xff00ffffff00ffff,
+    0x0000ffffffff0000, 0xff00ffffffff00ff, 0xff00ffffffffff00, 0x0000ffffffffffff,
+    0xffff000000000000, 0x00ff0000000000ff, 0x00ff00000000ff00, 0xffff00000000ffff,
+    0x00ff000000ff0000, 0xffff000000ff00ff, 0xffff000000ffff00, 0x00ff000000ffffff,
+    0x00ff0000ff000000, 0xffff0000ff0000ff, 0xffff0000ff00ff00, 0x00ff0000ff00ffff,
+    0xffff0000ffff0000, 0x00ff0000ffff00ff, 0x00ff0000ffffff00, 0xffff0000ffffffff,
+    0x00ff00ff00000000, 0xffff00ff000000ff, 0xffff00ff0000ff00, 0x00ff00ff0000ffff,
+    0xffff00ff00ff0000, 0x00ff00ff00ff00ff, 0x00ff00ff00ffff00, 0xffff00ff00ffffff,
+    0xffff00ffff000000, 0x00ff00ffff0000ff, 0x00ff00ffff00ff00, 0xffff00ffff00ffff,
+    0x00ff00ffffff0000, 0xffff00ffffff00ff, 0xffff00ffffffff00, 0x00ff00ffffffffff,
+    0x00ffff0000000000, 0xffffff00000000ff, 0xffffff000000ff00, 0x00ffff000000ffff,
+    0xffffff0000ff0000, 0x00ffff0000ff00ff, 0x00ffff0000ffff00, 0xffffff0000ffffff,
+    0xffffff00ff000000, 0x00ffff00ff0000ff, 0x00ffff00ff00ff00, 0xffffff00ff00ffff,
+    0x00ffff00ffff0000, 0xffffff00ffff00ff, 0xffffff00ffffff00, 0x00ffff00ffffffff,
+    0xffffffff00000000, 0x00ffffff000000ff, 0x00ffffff0000ff00, 0xffffffff0000ffff,
+    0x00ffffff00ff0000, 0xffffffff00ff00ff, 0xffffffff00ffff00, 0x00ffffff00ffffff,
+    0x00ffffffff000000, 0xffffffffff0000ff, 0xffffffffff00ff00, 0x00ffffffff00ffff,
+    0xffffffffffff0000, 0x00ffffffffff00ff, 0x00ffffffffffff00, 0xffffffffffffffff,
+]

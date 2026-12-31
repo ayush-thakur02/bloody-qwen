@@ -1,0 +1,15 @@
+/// `tokenize`: prints the token ids of standard input.
+namespace bloody_qwen.cli
+
+/// Runs the `tokenize` command. Needs only the first file of the model.
+pub fn run_tokenize(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+    let files = bloody_qwen.model.Files.open(bloody_qwen.model.split_paths(path))?
+    defer bloody_qwen.model.Files.close(move files)
+    let t = bloody_qwen.text.Tokenizer.load(files.data(0))?
+    let ids: Vec<u32> = []
+    let input = std.sys.Stdio.read_all_bytes(MAX_INPUT)?
+    t.encode_with_special(input, mut ids)
+    let line = ""
+    for id in ids { line = "$line$id " }
+    std.sys.Stdio.write_out("${line.trim()}\n")?
+}

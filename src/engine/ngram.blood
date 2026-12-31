@@ -1,0 +1,82 @@
+/// Hashed n-gram embeddings from the large lookup table, injected before one layer.
+namespace bloody_qwen.engine
+
+/// Largest hashed n-gram, also the dilation of the n-gram convolution.
+priv const NGRAM: u64 = 3
+
+/// The `n`-gram table rows of token `at`, following the reference hash: positions beyond a
+/// document boundary (`eos`) or the start of the text hash as `eos`.
+pub fn ngram_rows(p: bloody_qwen.model.Ngram, tokens: Vec<u32>, at: u64) -> Vec<u64> {
+    let ids: [u64; 3] = [tokens[at].to_u64(), p.eos.to_u64(), p.eos.to_u64()]
+    for back in 1..NGRAM {
+        if back > at || tokens[at - back] == p.eos { break }
+        ids[back] = tokens[at - back].to_u64()
+    }
+    let rows: Vec<u64> = []
+    let mixed = ids[0] * p.mult[0]
+    for g in 1..NGRAM {
+        mixed = mixed ^ (ids[g] * p.mult[g])
+        for i in 0..p.per_ngram {
+            let j = (g - 1) * p.per_ngram + i
+            rows.push(mixed % p.sizes[j] + p.offsets[j])
+        }
+    }
+    rows
+}
+
+/// Adds the hashed n-gram features to the residual streams.
+priv fn ngram_block(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: State, mut h: Vec<f32>, n: u64) needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let p = m.ngram
+    let wide = c.streams * c.embd
+    let width = p.table.cols
+    let heads = p.sizes.len()
+    let toks = st.tokens
+    let pos = st.pos
+    let table = files.data(p.table.file)
+    let emb: Vec<f32> = Vec.filled(n * c.embd, 0.0)
+    // Rows come from random places in a table larger than memory, so page faults run in parallel.
+    std.tasks.par_for_chunks_mut<f32>(mut emb.view_of_mut(), c.embd, { t: u64, mut part: [f32] => {
+        let rows = ngram_rows(p, toks, pos + t)
+        for j in 0..heads {
+            bloody_qwen.quant.row_floats(p.table.ty, p.table.rows_of(table, rows[j], rows[j] + 1), mut part[j * width..(j + 1) * width])
+        }
+    } })
+    let acts = acts_for(emb, n, [p.key, p.value])
+    let key = matmul(files, p.key, acts)
+    let value = matmul(files, p.value, acts)
+    let past = st.ngram.len() / wide
+    let hist = st.ngram.clone()
+    hist.reserve(n * wide)
+    let gated: Vec<f32> = Vec.filled(n * wide, 0.0)
+    let root = c.embd.to_f32().sqrt()
+    for t in 0..n {
+        let k = key.items.slice_mut(t * wide, (t + 1) * wide)
+        grouped_norm(mut k, p.norm_key.view_of(), c.embd, c.eps)
+        let q = h.view_of()[t * wide..(t + 1) * wide].to_vec()
+        grouped_norm(mut q.view_of_mut(), p.norm_query.view_of(), c.embd, c.eps)
+        for s in 0..c.streams {
+            let a = s * c.embd
+            let g = bloody_qwen.math.dot(k[a..a + c.embd], q.view_of()[a..a + c.embd]) / root
+            let mag = std.f32.max(if g < 0.0 { -g } else { g }, 0.000001).sqrt()
+            let w = bloody_qwen.math.sigmoid(if g < 0.0 { -mag } else if g > 0.0 { mag } else { 0.0 })
+            bloody_qwen.math.axpy(w, value.view_of()[t * c.embd..(t + 1) * c.embd], mut gated.items.slice_mut(t * wide + a, t * wide + a + c.embd))
+        }
+        let row = gated.view_of()[t * wide..(t + 1) * wide].to_vec()
+        grouped_norm(mut row.view_of_mut(), p.norm_conv.view_of(), c.embd, c.eps)
+        for v in row { hist.push(v) }
+    }
+    let kern = p.conv.len() / wide
+    for t in 0..n {
+        let conv: Vec<f32> = Vec.filled(wide, 0.0)
+        for k in 0..kern {
+            let src = (past + t - (kern - 1 - k) * NGRAM) * wide
+            for i in 0..wide { conv[i] = conv[i] + p.conv[i * kern + k] * hist[src + i] }
+        }
+        bloody_qwen.math.silu_into(mut conv.view_of_mut())
+        let dst = h.items.slice_mut(t * wide, (t + 1) * wide)
+        bloody_qwen.math.axpy(1.0, conv.view_of(), mut dst)
+        bloody_qwen.math.axpy(1.0, gated.view_of()[t * wide..(t + 1) * wide], mut dst)
+    }
+    st.ngram = hist.view_of()[n * wide..(n + past) * wide].to_vec()
+}

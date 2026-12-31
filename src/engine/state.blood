@@ -1,0 +1,72 @@
+/// What the model remembers of the text so far.
+namespace bloody_qwen.engine
+
+/// Everything a conversation has built up. It only grows: linear layers fold each token into their
+/// memory for good, so there is no going back to an earlier position.
+pub struct State {
+    /// Tokens evaluated so far.
+    pub pos: u64
+    /// Their ids, for hashing n-grams.
+    pub tokens: Vec<u32>
+    /// Per-layer state; a layer of the other kind leaves its entry empty.
+    pub linear: Vec<LinearState>
+    pub attention: Vec<AttentionState>
+    /// The last `3 * (kernel - 1)` rows of normalized n-gram values, oldest first.
+    pub ngram: Vec<f32>
+}
+
+/// State of a gated-delta linear layer.
+pub struct LinearState {
+    /// The last `conv - 1` rows of mixed qkv.
+    pub conv: Vec<f32>
+    pub heads: Vec<Head>
+}
+
+/// One value head of a gated-delta layer: its `k x v` memory and the batch output it computes.
+pub struct Head {
+    pub s: Vec<f32>
+    pub out: Vec<f32>
+    /// Scratch: what the memory currently recalls for a key.
+    pub mem: Vec<f32>
+}
+
+/// State of a full attention layer: a KV cache and the index over it.
+pub struct AttentionState {
+    /// `[kv_head][pos][head_dim]`, one growing buffer per kv head.
+    pub k: Vec<Vec<f32>>
+    pub v: Vec<Vec<f32>>
+    /// Pooled, normalized and rotated index keys, one per complete token group.
+    pub pool: Vec<f32>
+    /// Sum of the index keys in the unfinished group.
+    pub tail: Vec<f32>
+}
+
+/// The state before the first token.
+pub fn State.new(m: bloody_qwen.model.Model) -> State {
+    let c = m.cfg
+    let linear: Vec<LinearState> = []
+    let full: Vec<AttentionState> = []
+    let mixed = c.lin_dim * (2 * c.lin_k_heads + c.lin_v_heads)
+    for layer in m.layers {
+        match layer.mix {
+            .Linear(_) => {
+                let heads: Vec<Head> = []
+                for _ in 0..c.lin_v_heads {
+                    heads.push(Head { s: Vec.filled(c.lin_dim * c.lin_dim, 0.0), out: [], mem: Vec.filled(c.lin_dim, 0.0) })
+                }
+                linear.push(LinearState { conv: Vec.filled((c.conv - 1) * mixed, 0.0), heads: move heads })
+                full.push(AttentionState { k: [], v: [], pool: [], tail: [] })
+            }
+            .Attention(_) => {
+                let k: Vec<Vec<f32>> = []
+                let v: Vec<Vec<f32>> = []
+                for _ in 0..c.kv_heads { k.push([]); v.push([]) }
+                full.push(AttentionState { k: move k, v: move v, pool: [], tail: Vec.filled(c.idx_dim, 0.0) })
+                linear.push(LinearState { conv: [], heads: [] })
+            }
+        }
+    }
+    let wide = c.streams * c.embd
+    let past = (m.ngram.conv.len() / wide - 1) * NGRAM
+    State { pos: 0, tokens: [], linear: move linear, attention: move full, ngram: Vec.filled(past * wide, 0.0) }
+}

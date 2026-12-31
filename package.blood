@@ -1,6 +1,7 @@
 Package {
     name: "bloody_qwen"
     version: "0.1.0"
+    src: "src"
     entry: "bloody_qwen.main"
     deps: [Dep { name: "gguf", source: .Blood }]
 }

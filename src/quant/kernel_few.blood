@@ -1,0 +1,53 @@
+/// Kernel for 2 to 5 tokens: decodes a block once, then takes one dot product per token.
+namespace bloody_qwen.quant
+
+/// [[mul_rows]] for a few tokens: decodes each block once, then takes one dot product per token.
+priv fn mul_rows_few(ty: u32, w: [u8], rb: u64, a: Acts, mut out: [f32]) {
+    let n = a.n
+    let bb = block_bytes(ty)
+    let b = Block.new()
+    for r in 0..out.len() / n {
+        for t in 0..n { out[r * n + t] = 0.0 }
+        for k in 0..a.dim / 256 {
+            let at = r * rb + k * bb
+            decode(ty, w[at..at + bb], mut b)
+            few_block(b, a, k, mut out[r * n..(r + 1) * n])
+        }
+    }
+}
+
+/// Adds the product of block `k` with each token to `out`.
+@overflow(wrap)
+priv fn few_block(b: Block, a: Acts, k: u64, mut out: [f32]) {
+    // `usdot` wants unsigned values on one side, so activations are offset by 128 and each lane
+    // starts from what that offset adds.
+    let ones = std.simd.u8x32.splat(1)
+    let flip = std.simd.u8x32.splat(128)
+    let zero = std.simd.i32x8.splat(0)
+    let start: [simd<i32, 8>; 8] = [zero; 8]
+    for g in 0..8u64 {
+        let sums = std.simd.i32x8.to_array(std.simd.u8x32.usdot(zero, ones, std.simd.i8x32.load(b.w, g * 32)))
+        start[g] = std.simd.i32x8.from_array([
+            -128 * sums[0], -128 * sums[1], -128 * sums[2], -128 * sums[3],
+            -128 * sums[4], -128 * sums[5], -128 * sums[6], -128 * sums[7],
+        ])
+    }
+    for t in 0..out.len() {
+        let at = k * a.n + t
+        let q = a.q.view_of()[at * 256..at * 256 + 256]
+        let s = a.s.view_of()[at * 8..at * 8 + 8]
+        let acc = std.simd.f32x8.splat(0.0)
+        for g in 0..8u64 {
+            let d = std.simd.u8x32.usdot(start[g], std.simd.u8x32.load(q, g * 32) ^ flip, std.simd.i8x32.load(b.w, g * 32))
+            let lo = b.sc[g * 2] * s[g]
+            let hi = b.sc[g * 2 + 1] * s[g]
+            acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d), std.simd.f32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]), acc)
+        }
+        let v = std.simd.f32x8.reduce_add(acc)
+        if b.shifted {
+            let bs = a.b.view_of()[at * 16..at * 16 + 16]
+            for g in 0..8u64 { v -= b.mn[g] * (bs[g * 2] + bs[g * 2 + 1]) }
+        }
+        out[t] = out[t] + v
+    }
+}

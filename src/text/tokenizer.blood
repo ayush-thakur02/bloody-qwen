@@ -2,7 +2,7 @@
 ///
 /// The file lists merges in the order of the ids they produce, and no two produce the same token.
 /// So ids compare like merge ranks, and only the length of a token's left half has to be kept.
-namespace bloody_qwen.tokenizer
+namespace bloody_qwen.text
 
 pub const IM_START: u32 = 248045
 pub const IM_END: u32 = 248046
@@ -41,6 +41,7 @@ priv fn raw_byte(c: u32) -> u8 {
     (if k <= 32 { k } else if k <= 66 { k - 33 + 127 } else { 173 }).to_u8()
 }
 
+/// Reads the vocabulary and merges from the metadata of the first model file.
 pub fn Tokenizer.load(d: [u8]) -> Tokenizer fails { bloody_qwen.model.LoadError } {
     let toks = strings(d, "tokenizer.ggml.tokens")?
     let kinds = array(d, "tokenizer.ggml.token_type")?
@@ -109,12 +110,7 @@ pub fn Tokenizer.bytes_of(t: Tokenizer, id: u32) -> [u8] {
     t.blob.view_of()[from..t.ends[i]]
 }
 
-priv const L: u32 = 1
-priv const M: u32 = 2
-priv const N: u32 = 3
-priv const SPACE: u32 = 4
-
-priv fn is_word(c: u32) -> bool { c == L || c == M }
+priv fn is_word(c: u32) -> bool { c == LETTER || c == MARK }
 
 /// Length of a contraction suffix such as `'ll` at `i`, or 0.
 priv fn contraction(s: [u8], i: u64) -> u64 {
@@ -136,14 +132,14 @@ pub fn word_end(s: [u8], i: u64) -> u64 requires i < s.len {
     let short = contraction(s, i)
     if short > 0 { return i + short }
     let (c, n) = scalar_at(s, i)
-    let k = bloody_qwen.unicode.class_of(c)
+    let k = class_of(c)
     let next = i + n
-    let nk: u32 = if next < s.len() { bloody_qwen.unicode.class_of(scalar_at(s, next).0) } else { 99 }
+    let nk: u32 = if next < s.len() { class_of(scalar_at(s, next).0) } else { 99 }
     let newline = c == 10 || c == 13
-    if is_word(k) || (!newline && k != N && is_word(nk)) { return run(s, next, { x, _c => is_word(x) }) }
-    if k == N { return next }
-    if k == 0 || (c == 0x20 && nk == 0) {
-        return run(s, run(s, next, { x, _c => x == 0 }), { _x, ch => ch == 10 || ch == 13 })
+    if is_word(k) || (!newline && k != NUMBER && is_word(nk)) { return run(s, next, { x, _c => is_word(x) }) }
+    if k == NUMBER { return next }
+    if k == OTHER || (c == 0x20 && nk == OTHER) {
+        return run(s, run(s, next, { x, _c => x == OTHER }), { _x, ch => ch == 10 || ch == 13 })
     }
     // Whitespace: through its last newline if it has one, else all but the space before a word.
     let end = i
@@ -151,7 +147,7 @@ pub fn word_end(s: [u8], i: u64) -> u64 requires i < s.len {
     let last = i
     while end < s.len() {
         let (ch, m) = scalar_at(s, end)
-        if bloody_qwen.unicode.class_of(ch) != SPACE { break }
+        if class_of(ch) != SPACE { break }
         last = end
         end += m
         if ch == 10 || ch == 13 { last_line = end }
@@ -164,7 +160,7 @@ priv fn run(s: [u8], from: u64, keep: |u32, u32| -> bool) -> u64 {
     let i = from
     while i < s.len() {
         let (c, n) = scalar_at(s, i)
-        if !keep(bloody_qwen.unicode.class_of(c), c) { break }
+        if !keep(class_of(c), c) { break }
         i += n
     }
     i
@@ -179,6 +175,7 @@ priv fn Tokenizer.merge(t: Tokenizer, w: [u8], a: u64, b: u64, c: u64) -> u32 {
     if t.left[id.to_u64()].to_u64() == b - a { id } else { NO_MERGE }
 }
 
+/// Appends the tokens of one word: repeatedly joins the pair whose merge came first in training.
 priv fn Tokenizer.bpe(t: Tokenizer, w: [u8], mut out: Vec<u32>) {
     // `cut` holds part boundaries, `rank[i]` the merge of parts `i` and `i + 1`.
     let cut: Vec<u64> = []

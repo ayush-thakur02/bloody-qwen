@@ -1,0 +1,144 @@
+/// Mixture of experts: routes each token to 8 of 256 experts plus a shared one.
+namespace bloody_qwen.engine
+
+/// One expert (or, at index `experts`, the shared one) and the tokens routed to it.
+pub struct Job {
+    pub expert: u64
+    pub toks: Vec<u64>
+    /// How much the result counts for each of `toks`.
+    pub weight: Vec<f32>
+    /// The expert's results, one row per entry of `toks`.
+    pub hidden: Vec<f32>
+}
+
+/// Softmax router: every token's top experts with weights renormalized to sum to one.
+priv fn route(c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, n: u64) -> Vec<Job> needs { std.tasks.Tasks } {
+    let by: Vec<Job> = []
+    for e in 0..c.experts + 1 { by.push(Job { expert: e, toks: [], weight: [], hidden: [] }) }
+    let xv = x.view_of()
+    let rv = w.router.view_of()
+    // `score[e * n + t]`, so that each expert's weights are read once.
+    let score: Vec<f32> = Vec.filled(c.experts * n, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut score.view_of_mut(), 32 * n, { i: u64, mut part: [f32] => {
+        for j in 0..part.len() {
+            let e = i * 32 + j / n
+            let at = j % n * c.embd
+            part[j] = bloody_qwen.math.dot(xv[at..at + c.embd], rv[e * c.embd..(e + 1) * c.embd])
+        }
+    } })
+    let p: Vec<f32> = Vec.filled(c.experts, 0.0)
+    for t in 0..n {
+        let xt = xv[t * c.embd..(t + 1) * c.embd]
+        for e in 0..c.experts { p[e] = score[e * n + t] }
+        bloody_qwen.math.softmax(mut p.view_of_mut())
+        let top: Vec<u64> = []
+        let sum: f32 = 0.0
+        for _ in 0..c.experts_used {
+            let best: u64 = 0
+            let bv: f32 = -1.0
+            for e in 0..c.experts { if p[e] > bv { bv = p[e]; best = e } }
+            top.push(best)
+            sum += bv
+            by[best].weight.push(bv)
+            by[best].toks.push(t)
+            p[best] = -2.0
+        }
+        for e in top {
+            let last = by[e].weight.len() - 1
+            by[e].weight[last] = by[e].weight[last] / sum
+        }
+        by[c.experts].toks.push(t)
+        by[c.experts].weight.push(bloody_qwen.math.sigmoid(bloody_qwen.math.dot(xt, w.shared_gate.view_of())))
+    }
+    let jobs: Vec<Job> = []
+    for j in move by { if j.toks.len() > 0 { jobs.push(move j) } }
+    // Biggest first, so no worker is left alone with a long job at the end.
+    jobs.sort_by { a, b => b.toks.len().cmp(a.toks.len()) }
+    jobs
+}
+
+/// Runs every token's experts and returns their weighted sums, `n` rows of `embd`.
+///
+/// Tokens are grouped by expert, so an expert's weights are decoded once for all its tokens.
+priv fn moe_block(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ff = c.expert_ff
+    let jobs = route(c, w, x, n)
+    if n == 1 { return moe_one(files, c, w, x, jobs) }
+    let xv = x.view_of()
+    std.tasks.par_for_chunks_mut<Job>(mut jobs.view_of_mut(), 1, { _i: u64, mut part: [Job] => {
+        let k = part[0].toks.len()
+        let e = part[0].expert
+        let shared = e == c.experts
+        let base = if shared { 0 } else { e }
+        let inp: Vec<f32> = Vec.with_capacity(k * c.embd)
+        for t in part[0].toks { bloody_qwen.math.push_all(mut inp, xv[t * c.embd..(t + 1) * c.embd]) }
+        let tg = if shared { w.sh_gate } else { w.gate }
+        let tu = if shared { w.sh_up } else { w.up }
+        let td = if shared { w.sh_down } else { w.down }
+        let acts = bloody_qwen.quant.Acts.of(inp.view_of(), k, c.embd, bloody_qwen.quant.is_float(tg.ty) || bloody_qwen.quant.is_float(tu.ty))
+        let g: Vec<f32> = Vec.filled(ff * k, 0.0)
+        let u: Vec<f32> = Vec.filled(ff * k, 0.0)
+        bloody_qwen.quant.mul_rows(tg.ty, tg.rows_of(files.data(tg.file), base * ff, (base + 1) * ff), acts, mut g.view_of_mut())
+        bloody_qwen.quant.mul_rows(tu.ty, tu.rows_of(files.data(tu.file), base * ff, (base + 1) * ff), acts, mut u.view_of_mut())
+        bloody_qwen.math.silu_into(mut g.view_of_mut())
+        let mid: Vec<f32> = Vec.filled(ff * k, 0.0)
+        for r in 0..ff { for j in 0..k { mid[j * ff + r] = g[r * k + j] * u[r * k + j] } }
+        let hid: Vec<f32> = Vec.filled(c.embd * k, 0.0)
+        bloody_qwen.quant.mul_rows(
+            td.ty, td.rows_of(files.data(td.file), base * c.embd, (base + 1) * c.embd),
+            bloody_qwen.quant.Acts.of(mid.view_of(), k, ff, bloody_qwen.quant.is_float(td.ty)), mut hid.view_of_mut(),
+        )
+        part[0].hidden = Vec.filled(c.embd * k, 0.0)
+        for i in 0..(k + TURN - 1) / TURN {
+            transpose(hid.view_of(), k, i * TURN, c.embd, mut part[0].hidden.items.slice_mut(i * TURN * c.embd, std.num.min((i + 1) * TURN, k) * c.embd))
+        }
+    } })
+    // Where each token's experts left their results: job and row.
+    let from: Vec<Vec<(u64, u64)>> = []
+    for _ in 0..n { from.push([]) }
+    for j in 0..jobs.len() { for i in 0..jobs[j].toks.len() { from[jobs[j].toks[i]].push((j, i)) } }
+    let out: Vec<f32> = Vec.filled(n * c.embd, 0.0)
+    let jv = jobs
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), c.embd, { t: u64, mut part: [f32] => {
+        for f in from[t] {
+            bloody_qwen.math.axpy(jv[f.0].weight[f.1], jv[f.0].hidden.view_of()[f.1 * c.embd..(f.1 + 1) * c.embd], mut part)
+        }
+    } })
+    out
+}
+
+/// The single-token path: rows of all chosen experts are spread over the workers, which balances
+/// nine experts over any number of threads.
+priv fn moe_one(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, jobs: Vec<Job>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ff = c.expert_ff
+    let acts = acts_for(x, 1, [w.gate, w.up, w.sh_gate, w.sh_up])
+    let m = jobs.len()
+    let step: u64 = 128
+    let mid: Vec<f32> = Vec.filled(m * ff, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut mid.view_of_mut(), step, { i: u64, mut part: [f32] => {
+        let e = jobs[i * step / ff].expert
+        let shared = e == c.experts
+        let row = i * step % ff + (if shared { 0 } else { e * ff })
+        let tg = if shared { w.sh_gate } else { w.gate }
+        let tu = if shared { w.sh_up } else { w.up }
+        let u: [f32; 128] = [0.0; 128]
+        bloody_qwen.quant.mul_rows(tg.ty, tg.rows_of(files.data(tg.file), row, row + step), acts, mut part)
+        bloody_qwen.quant.mul_rows(tu.ty, tu.rows_of(files.data(tu.file), row, row + step), acts, mut u)
+        bloody_qwen.math.silu_into(mut part)
+        for r in 0..step { part[r] = part[r] * u[r] }
+    } })
+    let hid: Vec<bloody_qwen.quant.Acts> = []
+    for j in 0..m { hid.push(bloody_qwen.quant.Acts.of(mid.view_of()[j * ff..(j + 1) * ff], 1, ff, bloody_qwen.quant.is_float(w.down.ty) || bloody_qwen.quant.is_float(w.sh_down.ty))) }
+    let out: Vec<f32> = Vec.filled(c.embd, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), step, { i: u64, mut part: [f32] => {
+        let tmp: [f32; 128] = [0.0; 128]
+        for j in 0..m {
+            let shared = jobs[j].expert == c.experts
+            let td = if shared { w.sh_down } else { w.down }
+            let row = i * step + (if shared { 0 } else { jobs[j].expert * c.embd })
+            bloody_qwen.quant.mul_rows(td.ty, td.rows_of(files.data(td.file), row, row + step), hid[j], mut tmp)
+            bloody_qwen.math.axpy(jobs[j].weight[0], tmp, mut part)
+        }
+    } })
+    out
+}

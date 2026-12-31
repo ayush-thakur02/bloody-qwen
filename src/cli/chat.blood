@@ -1,0 +1,54 @@
+/// `chat`: answers one prompt, or holds a conversation line by line.
+namespace bloody_qwen.cli
+
+/// What `chat` was asked to do, apart from the model path and sampling.
+pub struct Talk {
+    pub prompt: Option<str>
+    pub system: str
+    pub effort: bloody_qwen.chat.Effort
+    pub raw: bool
+    pub limit: u64
+}
+
+/// Runs the `chat` command. `pick` chooses each token of the replies.
+pub fn run_chat(path: str, talk: Talk, mut pick: bloody_qwen.chat.Sampler) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+    let (files, m) = load(path)?
+    defer bloody_qwen.model.Files.close(move files)
+    let t = bloody_qwen.text.Tokenizer.load(files.data(0))?
+    let s = bloody_qwen.chat.Session { state: bloody_qwen.engine.State.new(m), pending: [] }
+    if talk.prompt is .Some(text) {
+        if talk.raw { t.encode_with_special(text, mut s.pending) } else {
+            s.pending = bloody_qwen.chat.opening(t, talk.effort, talk.system)
+            bloody_qwen.chat.user_turn(t, talk.effort, text, mut s.pending)
+        }
+        if s.pending.len() == 0 { return }
+        let r = s.reply(files, m, t, mut pick, talk.limit)?
+        std.sys.Stdio.write_out("\n")?
+        report(r)
+        return
+    }
+    s.pending = bloody_qwen.chat.opening(t, talk.effort, talk.system)
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_INPUT))
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let line = lines.next_line() catch {
+            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+            _ => { std.sys.Stdio.eprintln("bloody-qwen: skipped a line that is not UTF-8 or too long"); continue }
+        }
+        let .Some(text) = line else { break }
+        if text.trim().len() == 0 { continue }
+        bloody_qwen.chat.user_turn(t, talk.effort, text, mut s.pending)
+        let r = s.reply(files, m, t, mut pick, talk.limit)?
+        s.end_turn(t)
+        std.sys.Stdio.write_out("\n")?
+        report(r)
+    }
+}
+
+/// Tokens per second to one decimal.
+priv fn per_s(n: u64, ns: u64) -> f64 { (n * 10_000_000_000 / std.num.max(ns, 1)).to_f64() / 10.0 }
+
+/// Token counts and speeds of one reply, on standard error.
+priv fn report(r: bloody_qwen.chat.Reply) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[prompt ${r.prompt_tokens} tokens, ${per_s(r.prompt_tokens, r.prompt_ns)}/s; reply ${r.tokens} tokens, ${per_s(r.tokens, r.decode_ns)}/s]")
+}

@@ -7,7 +7,7 @@ tags:
   - performance
 ai-first: true
 decision: One token uses kernels that decode straight into the dot product; batches decode once per row.
-status: accepted
+status: superseded
 related-projects: ["[[Projects/bloody-qwen]]"]
 relations:
   depends_on:
@@ -21,7 +21,7 @@ applies-when:
 
 ## For future agent
 
-This decision explains the fused kernels in `quant.blood` and records two rewrites that did not help. Read it before optimizing, to avoid repeating them. Measured on 2026-12-31 on a noisy shared host.
+The batch half of this decision was replaced by [[Knowledge/ADR-004 - Interleave batches into 512-bit tiles]]; the single-token half still holds. It explains the fused kernels in `kernel_one.blood` and records two rewrites that did not help. Read it before optimizing, to avoid repeating them. Measured on 2026-12-31 on a noisy shared host.
 
 ## Decision
 
@@ -29,7 +29,7 @@ This decision explains the fused kernels in `quant.blood` and records two rewrit
 
 ## Tried and rejected
 
-- **Offset activations** (`x + 128` as unsigned, signed weights): no gain at 16 tokens and slower at 2 to 4, which is what experts see.
+- **Offset activations** (`x + 128` as unsigned, signed weights): no gain at 16 tokens and slower at 2 to 4, which is what experts see. This holds for one dot product per token only.
 - **Two accumulators** in the Q4, Q5, Q6 and IQ kernels: no gain. In Q8_0 it gave 38% and was kept.
 
 ## Lesson

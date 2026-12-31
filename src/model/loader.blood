@@ -1,0 +1,226 @@
+/// Reads the GGUF metadata, finds every tensor by name and checks its shape and type.
+namespace bloody_qwen.model
+
+/// Why a set of GGUF files cannot be run.
+@derive(Show)
+pub enum LoadError {
+    BadHeader { file: u64 }
+    WrongArch { arch: str }
+    MissingKey { key: str }
+    MissingTensor { name: str }
+    BadShape { name: str }
+    UnsupportedType { name: str, ty: u32 }
+}
+
+/// Validates every tensor's shape and type, so the forward pass cannot meet a surprise.
+pub fn Model.load(f: Files) -> Model fails { LoadError } {
+    let ix = Index.build(f)?
+    let c = read_config(f.data(0))?
+    let layers: Vec<Layer> = []
+    for il in 0..c.layers {
+        let p = "blk.$il"
+        layers.push(Layer {
+            attn_mixer: mixer(ix, f, c, "$p.hc_attn_norm.weight", "$p.hc_attn_down_inject.weight", "$p.hc_attn_up.weight", c.streams)?,
+            ffn_mixer: mixer(ix, f, c, "$p.hc_ffn_norm.weight", "$p.hc_ffn_down_inject.weight", "$p.hc_ffn_up.weight", c.streams)?,
+            mix: load_mix(ix, f, c, il)?,
+            moe: load_moe(ix, f, c, il)?,
+        })
+    }
+    Model {
+        cfg: c,
+        embd: ix.mat("token_embd.weight", c.embd, c.vocab)?,
+        output: ix.mat("output.weight", c.embd, c.vocab)?,
+        out_mixer: mixer(ix, f, c, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", 0)?,
+        ngram: load_ngram(ix, f, c)?,
+        layers: move layers,
+    }
+}
+
+/// Reads the hyper-parameters. Fails for any architecture but `qwen4exp`.
+priv fn read_config(d: [u8]) -> Config fails { LoadError } {
+    let arch = gguf.get_str(d, "general.architecture") ?? ""
+    if arch != "qwen4exp" { fail .WrongArch { arch } }
+    let mtp = gguf.get_u32(d, "qwen4exp.nextn_predict_layers") ?? 0
+    Config {
+        layers: need_u64(d, "block_count")? - mtp.to_u64(),
+        embd: need_u64(d, "embedding_length")?,
+        vocab: (gguf.get_array_info(d, "tokenizer.ggml.tokens") ?? { fail .MissingKey { key: "tokenizer.ggml.tokens" } }).count,
+        heads: need_u64(d, "attention.head_count")?,
+        kv_heads: need_u64(d, "attention.head_count_kv")?,
+        head_dim: need_u64(d, "attention.key_length")?,
+        rope_dim: need_u64(d, "rope.dimension_count")?,
+        rope_base: need_f32(d, "rope.freq_base")?,
+        eps: need_f32(d, "attention.layer_norm_rms_epsilon")?,
+        experts: need_u64(d, "expert_count")?,
+        experts_used: need_u64(d, "expert_used_count")?,
+        expert_ff: need_u64(d, "expert_feed_forward_length")?,
+        streams: need_u64(d, "hyper_connection.count")?,
+        mix_rank: need_u64(d, "hyper_connection.low_rank")?,
+        lin_k_heads: need_u64(d, "ssm.group_count")?,
+        lin_v_heads: need_u64(d, "ssm.time_step_rank")?,
+        lin_dim: need_u64(d, "ssm.state_size")?,
+        conv: need_u64(d, "ssm.conv_kernel")?,
+        idx_heads: need_u64(d, "attention.indexer.head_count")?,
+        idx_dim: need_u64(d, "attention.indexer.key_length")?,
+        idx_budget: need_u64(d, "attention.indexer.top_k")?,
+        idx_group: 4,
+        full_every: need_u64(d, "full_attention_interval")?,
+        ctx_max: need_u64(d, "context_length")?,
+    }
+}
+
+/// Settings that must be present; `key` lacks the `qwen4exp.` prefix.
+priv fn need_u64(d: [u8], key: str) -> u64 fails { LoadError } {
+    let full = "qwen4exp.$key"
+    let .Some(v) = gguf.get_u32(d, full) else { fail .MissingKey { key: full } }
+    v.to_u64()
+}
+
+priv fn need_f32(d: [u8], key: str) -> f32 fails { LoadError } {
+    let full = "qwen4exp.$key"
+    let .Some(v) = gguf.get_f32(d, full) else { fail .MissingKey { key: full } }
+    v
+}
+
+/// An integer array of any 32- or 64-bit width.
+priv fn need_ints(d: [u8], key: str) -> Vec<u64> fails { LoadError } {
+    let full = "qwen4exp.$key"
+    let .Some(a) = gguf.get_array_info(d, full) else { fail .MissingKey { key: full } }
+    let w = a.elem_type.scalar_size()
+    let out: Vec<u64> = []
+    for i in 0..a.count {
+        let at = a.data_offset + i * w
+        out.push(if w == 8 { std.bytes.load_u64_le(d, at) } else { std.bytes.load_u32_le(d, at).to_u64() })
+    }
+    out
+}
+
+/// Name lookup over all files, built once.
+priv struct Index {
+    map: Map<str, Tensor>
+}
+
+/// Reads the tensor directories of all files.
+priv fn Index.build(f: Files) -> Index fails { LoadError } {
+    let map: Map<str, Tensor> = Map.new()
+    for i in 0..MAX_FILES {
+        let data = f.data(i)
+        if data.len() == 0 { continue }
+        let info = gguf.inspect(data, data.len())
+        if !info.is_ok() { fail .BadHeader { file: i } }
+        let it = gguf.TensorIter.new(info)
+        while it.next(data) is .Some(t) {
+            let name = t.name.to_str(data) ?? ""
+            let cols = t.dims[0]
+            let rows = t.dims[1] * t.dims[2] * t.dims[3]
+            map.insert(move name, Tensor {
+                ty: t.elem_type, file: i, at: info.data_offset + t.offset, cols, rows, row_bytes: t.byte_len / rows,
+            })
+        }
+    }
+    Index { map: move map }
+}
+
+/// A matrix the integer or float kernels will multiply by.
+priv fn Index.mat(ix: Index, name: str, cols: u64, rows: u64) -> Tensor fails { LoadError } {
+    let .Some(t) = ix.map.lookup(name) else { fail .MissingTensor { name: name.clone() } }
+    if t.cols != cols || t.rows != rows || cols % 256 != 0 { fail .BadShape { name: name.clone() } }
+    if bloody_qwen.quant.block_bytes(t.ty) == 0 { fail .UnsupportedType { name: name.clone(), ty: t.ty } }
+    t
+}
+
+/// A small tensor decoded to floats.
+priv fn Index.vec(ix: Index, f: Files, name: str, len: u64) -> Vec<f32> fails { LoadError } {
+    let .Some(t) = ix.map.lookup(name) else { fail .MissingTensor { name: name.clone() } }
+    if t.cols * t.rows != len { fail .BadShape { name: name.clone() } }
+    if !bloody_qwen.quant.is_float(t.ty) { fail .UnsupportedType { name: name.clone(), ty: t.ty } }
+    let out: Vec<f32> = Vec.filled(len, 0.0)
+    bloody_qwen.quant.row_floats(t.ty, t.rows_of(f.data(t.file), 0, t.rows), mut out.view_of_mut())
+    out
+}
+
+/// One stream mixer. `extra` counts the injection rows after the low-rank part.
+priv fn mixer(ix: Index, f: Files, c: Config, norm: str, down: str, up: str, extra: u64) -> Mixer fails { LoadError } {
+    let wide = c.streams * c.embd
+    Mixer {
+        norm: ix.vec(f, norm, wide)?,
+        down: ix.mat(down, wide, c.mix_rank + extra)?,
+        up: ix.mat(up, c.mix_rank, wide)?,
+    }
+}
+
+/// Tensors of layer `il`'s attention, linear or full.
+priv fn load_mix(ix: Index, f: Files, c: Config, il: u64) -> Mix fails { LoadError } {
+    let p = "blk.$il"
+    if (il + 1) % c.full_every == 0 {
+        return .Attention(Attention {
+            q: ix.mat("$p.attn_q.weight", c.embd, c.heads * c.head_dim * 2)?,
+            k: ix.mat("$p.attn_k.weight", c.embd, c.kv_heads * c.head_dim)?,
+            v: ix.mat("$p.attn_v.weight", c.embd, c.kv_heads * c.head_dim)?,
+            out: ix.mat("$p.attn_output.weight", c.heads * c.head_dim, c.embd)?,
+            q_norm: ix.vec(f, "$p.attn_q_norm.weight", c.head_dim)?,
+            k_norm: ix.vec(f, "$p.attn_k_norm.weight", c.head_dim)?,
+            idx_q: ix.mat("$p.indexer.q_proj.weight", c.embd, c.idx_heads * c.idx_dim)?,
+            idx_k: ix.mat("$p.indexer.k_proj.weight", c.embd, c.idx_dim)?,
+            idx_q_norm: ix.vec(f, "$p.indexer.q_norm.weight", c.idx_dim)?,
+            idx_k_norm: ix.vec(f, "$p.indexer.k_norm.weight", c.idx_dim)?,
+        })
+    }
+    let kd = c.lin_k_heads * c.lin_dim
+    let vd = c.lin_v_heads * c.lin_dim
+    .Linear(Linear {
+        qkvz: ix.mat("$p.attn_qkv_gate.weight", c.embd, 2 * kd + 2 * vd)?,
+        beta_alpha: ix.mat("$p.ssm_beta_alpha.weight", c.embd, 2 * c.lin_v_heads)?,
+        out: ix.mat("$p.ssm_out.weight", vd, c.embd)?,
+        conv: ix.vec(f, "$p.ssm_conv1d.weight", c.conv * (2 * kd + vd))?,
+        a: ix.vec(f, "$p.ssm_a", c.lin_v_heads)?,
+        dt: ix.vec(f, "$p.ssm_dt.bias", c.lin_v_heads)?,
+        norm: ix.vec(f, "$p.ssm_norm.weight", c.lin_dim)?,
+    })
+}
+
+/// Tensors of layer `il`'s experts.
+priv fn load_moe(ix: Index, f: Files, c: Config, il: u64) -> Moe fails { LoadError } {
+    let p = "blk.$il"
+    let all = c.expert_ff * c.experts
+    Moe {
+        router: ix.vec(f, "$p.ffn_gate_inp.weight", c.embd * c.experts)?,
+        shared_gate: ix.vec(f, "$p.ffn_gate_inp_shexp.weight", c.embd)?,
+        gate: ix.mat("$p.ffn_gate_exps.weight", c.embd, all)?,
+        up: ix.mat("$p.ffn_up_exps.weight", c.embd, all)?,
+        down: ix.mat("$p.ffn_down_exps.weight", c.expert_ff, c.embd * c.experts)?,
+        sh_gate: ix.mat("$p.ffn_gate_shexp.weight", c.embd, c.expert_ff)?,
+        sh_up: ix.mat("$p.ffn_up_shexp.weight", c.embd, c.expert_ff)?,
+        sh_down: ix.mat("$p.ffn_down_shexp.weight", c.expert_ff, c.embd)?,
+    }
+}
+
+/// The n-gram embeddings and the parameters of their hash.
+priv fn load_ngram(ix: Index, f: Files, c: Config) -> Ngram fails { LoadError } {
+    let d = f.data(0)
+    let at = need_ints(d, "ple.layers")?
+    if at.len() != 1 { fail .BadShape { name: "ple.layers" } }
+    let il = at[0]
+    let p = "blk.$il"
+    let wide = c.streams * c.embd
+    let .Some(table) = ix.map.lookup("per_layer_token_embd.weight") else {
+        fail .MissingTensor { name: "per_layer_token_embd.weight (pass every split file)" }
+    }
+    let known = table.ty == bloody_qwen.quant.IQ4_NL || table.ty == bloody_qwen.quant.Q8_0 || bloody_qwen.quant.is_float(table.ty)
+    if !known { fail .UnsupportedType { name: "per_layer_token_embd.weight", ty: table.ty } }
+    Ngram {
+        layer: il,
+        key: ix.mat("$p.ple_key.weight", c.embd, wide)?,
+        value: ix.mat("$p.ple_value.weight", c.embd, c.embd)?,
+        norm_key: ix.vec(f, "$p.ple_norm_key.weight", wide)?,
+        norm_query: ix.vec(f, "$p.ple_norm_query.weight", wide)?,
+        norm_conv: ix.vec(f, "$p.ple_norm_conv.weight", wide)?,
+        conv: ix.vec(f, "$p.ple_conv1d.weight", need_u64(d, "ple.conv_kernel")? * wide)?,
+        table,
+        mult: need_ints(d, "ple.layer_multipliers")?,
+        offsets: need_ints(d, "ple.head_offsets")?,
+        sizes: need_ints(d, "ple.head_vocab_sizes")?,
+        per_ngram: need_u64(d, "ple.heads_per_ngram")?,
+        eos: need_u64(d, "ple.eos_token_id")?.to_u32(),
+    }
+}

@@ -1,0 +1,151 @@
+/// What a loaded model consists of: hyper-parameters and, per block, where its tensors lie.
+///
+/// Large tensors stay in the mapped files; norms, gates and convolution kernels are decoded to
+/// floats once at load.
+namespace bloody_qwen.model
+
+/// Where a tensor's bytes lie: `rows` rows of `cols` weights (inner experts flattened into rows).
+@derive(Copy)
+pub struct Tensor {
+    pub ty: u32
+    pub file: u64
+    pub at: u64
+    pub cols: u64
+    pub rows: u64
+    pub row_bytes: u64
+}
+
+/// The bytes of rows `[from, to)`.
+@inline
+pub fn Tensor.rows_of(t: Tensor, data: [u8], from: u64, to: u64) -> [u8] {
+    data[t.at + from * t.row_bytes..t.at + to * t.row_bytes]
+}
+
+/// Hyper-parameters, read from the GGUF metadata.
+@derive(Copy)
+pub struct Config {
+    /// Decoder layers, without the multi-token prediction head.
+    pub layers: u64
+    /// Width of one residual stream.
+    pub embd: u64
+    pub vocab: u64
+    /// Full attention: query heads, key/value heads and values per head.
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    /// Leading values of each head that get rotary positions, and the base of their frequencies.
+    pub rope_dim: u64
+    pub rope_base: f32
+    /// Variance floor of all RMS norms.
+    pub eps: f32
+    /// Experts per layer, how many a token uses, and their inner width.
+    pub experts: u64
+    pub experts_used: u64
+    pub expert_ff: u64
+    /// Residual streams and the rank of the gates that mix them.
+    pub streams: u64
+    pub mix_rank: u64
+    /// Linear attention: key and value heads, values per head, and tokens its convolution spans.
+    pub lin_k_heads: u64
+    pub lin_v_heads: u64
+    pub lin_dim: u64
+    pub conv: u64
+    /// Attention index: heads, values per head, groups it may pick, and tokens per group.
+    pub idx_heads: u64
+    pub idx_dim: u64
+    pub idx_budget: u64
+    pub idx_group: u64
+    /// Every how many layers one uses full attention.
+    pub full_every: u64
+    /// Longest text the model was made for.
+    pub ctx_max: u64
+}
+
+/// One hyper-connection mixer: grouped norm, low-rank gate and (except at the output) injection rows.
+pub struct Mixer {
+    pub norm: Vec<f32>
+    pub down: Tensor
+    pub up: Tensor
+}
+
+/// A gated-delta linear attention layer.
+pub struct Linear {
+    /// Query, key, value and output gate in one matrix.
+    pub qkvz: Tensor
+    /// Write strength (beta) and forgetting (alpha) of each head.
+    pub beta_alpha: Tensor
+    pub out: Tensor
+    pub conv: Vec<f32>
+    /// Decay rate and time-step bias of each head.
+    pub a: Vec<f32>
+    pub dt: Vec<f32>
+    pub norm: Vec<f32>
+}
+
+/// A full attention layer. The `idx` tensors belong to the index that picks what to attend to.
+pub struct Attention {
+    pub q: Tensor
+    pub k: Tensor
+    pub v: Tensor
+    pub out: Tensor
+    pub q_norm: Vec<f32>
+    pub k_norm: Vec<f32>
+    pub idx_q: Tensor
+    pub idx_k: Tensor
+    pub idx_q_norm: Vec<f32>
+    pub idx_k_norm: Vec<f32>
+}
+
+/// What a layer uses to mix information between tokens.
+pub enum Mix { Linear { l: Linear }, Attention { a: Attention } }
+
+/// Mixture of experts. `gate`, `up` and `down` hold all experts, one after the other.
+pub struct Moe {
+    /// Router weights, `experts` rows of `embd`.
+    pub router: Vec<f32>
+    pub shared_gate: Vec<f32>
+    pub gate: Tensor
+    pub up: Tensor
+    pub down: Tensor
+    /// The shared expert, which every token uses.
+    pub sh_gate: Tensor
+    pub sh_up: Tensor
+    pub sh_down: Tensor
+}
+
+/// Hashed n-gram embeddings injected before one layer.
+pub struct Ngram {
+    pub layer: u64
+    pub key: Tensor
+    pub value: Tensor
+    pub norm_key: Vec<f32>
+    pub norm_query: Vec<f32>
+    pub norm_conv: Vec<f32>
+    pub conv: Vec<f32>
+    /// The embeddings, looked up by hash. Larger than all other weights together.
+    pub table: Tensor
+    /// Hash multipliers; then where each sub-table starts and how many rows it has.
+    pub mult: Vec<u64>
+    pub offsets: Vec<u64>
+    pub sizes: Vec<u64>
+    pub per_ngram: u64
+    pub eos: u32
+}
+
+/// One decoder layer: a mixer and an attention block, then a mixer and the experts.
+pub struct Layer {
+    pub attn_mixer: Mixer
+    pub ffn_mixer: Mixer
+    pub mix: Mix
+    pub moe: Moe
+}
+
+/// A loaded model. Its tensors point into [[Files]].
+pub struct Model {
+    pub cfg: Config
+    pub embd: Tensor
+    pub output: Tensor
+    pub out_mixer: Mixer
+    pub ngram: Ngram
+    pub layers: Vec<Layer>
+}

@@ -1,6 +1,6 @@
 # Third-party notices
 
-`grids.blood` holds codebook tables generated from ggml / llama.cpp (<https://github.com/ggml-org/llama.cpp>), and `quant.blood` implements the block formats defined there. ggml is licensed as follows:
+`src/quant/grids.blood` holds codebook tables generated from ggml / llama.cpp (<https://github.com/ggml-org/llama.cpp>), and the other files in `src/quant/` implement the block formats defined there. ggml is licensed as follows:
 
 ```
 MIT License
