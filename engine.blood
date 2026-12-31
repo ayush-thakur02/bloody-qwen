@@ -4,7 +4,7 @@
 /// multiplied by all `n` activations, which is what makes prompt batches cheaper than decoding.
 namespace bloody_qwen.engine
 
-pub const MAX_BATCH: u64 = 64
+pub const MAX_BATCH: u64 = 256
 
 /// One value head of a gated-delta layer: its `k x v` memory and the batch output it computes.
 pub struct Head {
@@ -464,6 +464,8 @@ priv fn route(c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>
     }
     let jobs: Vec<Job> = []
     for j in move by { if j.toks.len() > 0 { jobs.push(move j) } }
+    // Biggest first, so no worker is left alone with a long job at the end.
+    jobs.sort_by { a, b => b.toks.len().cmp(a.toks.len()) }
     jobs
 }
 
@@ -575,4 +577,16 @@ pub fn eval(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: 
     let last = h.view_of()[(n - 1) * wide..n * wide].to_vec()
     let (x, _) = hc_mix(files, c, m.out_hc, last, 1)
     matmul(files, m.output, bloody_qwen.quant.Acts.of(x.view_of(), 1, c.embd))
+}
+
+/// Feeds `ids` in batches of at most `batch` and returns the logits after the last one.
+pub fn feed(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: State, ids: Vec<u32>, batch: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let at: u64 = 0
+    let logits: Vec<f32> = []
+    while at < ids.len() {
+        let to = std.num.min(at + batch, ids.len())
+        logits = eval(files, m, mut st, ids.view_of()[at..to], to == ids.len())
+        at = to
+    }
+    logits
 }

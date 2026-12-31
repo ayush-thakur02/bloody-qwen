@@ -1,0 +1,80 @@
+/// Picks the next token from logits: temperature, then top-k, then top-p.
+namespace bloody_qwen.sampler
+
+pub struct Sampler {
+    /// 0 always takes the best token.
+    pub temperature: f32
+    /// 0 keeps every token.
+    pub top_k: u64
+    pub top_p: f32
+    pub rng: std.rand.Rng
+}
+
+pub fn Sampler.pick(mut s: Sampler, logits: Vec<f32>) -> u32 requires logits.len() > 0 {
+    let k: u64 = if s.temperature <= 0.0 { 1 } else if s.top_k == 0 { logits.len() } else { std.num.min(s.top_k, logits.len()) }
+    let best = largest(logits, k)
+    if k == 1 { return best[0].1 }
+    let top = best[0].0
+    let p: Vec<f64> = []
+    let total: f64 = 0.0
+    for b in best {
+        let w = ((b.0 - top) / s.temperature).to_f64().exp()
+        p.push(w)
+        total += w
+    }
+    // The smallest prefix whose share reaches top_p.
+    let kept: f64 = 0.0
+    let n: u64 = 0
+    while n < p.len() && (n == 0 || kept < s.top_p.to_f64() * total) { kept += p[n]; n += 1 }
+    let at = s.rng.unit() * kept
+    for i in 0..n {
+        at -= p[i]
+        if at < 0.0 { return best[i].1 }
+    }
+    best[n - 1].1
+}
+
+/// The `k` largest logits with their ids, best first.
+priv fn largest(logits: Vec<f32>, k: u64) -> Vec<(f32, u32)> {
+    let out: Vec<(f32, u32)> = []
+    if k > 64 {
+        for i in 0..logits.len() { out.push((logits[i], i.to_u32())) }
+        out.sort_unstable_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+        out.truncate(k)
+        return out
+    }
+    let floor = std.f32.NEG_INFINITY
+    for i in 0..logits.len() {
+        if out.len() == k && logits[i] <= floor { continue }
+        out.insert_top_k((logits[i], i.to_u32()), k, { a, b => a.0 > b.0 })
+        floor = out[out.len() - 1].0
+    }
+    out
+}
+
+priv fn sampler(temperature: f32, top_k: u64, top_p: f32) -> Sampler {
+    Sampler { temperature, top_k, top_p, rng: std.rand.seeded(7) }
+}
+
+test "zero temperature is greedy" {
+    let s = sampler(0.0, 20, 0.95)
+    for _ in 0..20 { assert s.pick([0.1, 3.0, 2.9, -1.0]) == 1 }
+}
+
+test "top-k and top-p bound the choice" {
+    let k = sampler(5.0, 2, 1.0)
+    let p = sampler(1.0, 0, 0.5)
+    for _ in 0..200 {
+        let a = k.pick([0.1, 3.0, 2.9, -1.0])
+        assert a == 1 || a == 2
+        assert p.pick([0.0, 5.0, 1.0, 0.0]) == 1
+    }
+}
+
+test "frequencies follow the softmax" {
+    let s = sampler(1.0, 0, 1.0)
+    let hits: u64 = 0
+    // Probabilities 0.75 and 0.25: ln 3 apart.
+    for _ in 0..4000 { if s.pick([1.0986123, 0.0]) == 0 { hits += 1 } }
+    assert hits > 2880 && hits < 3120
+}

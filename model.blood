@@ -181,7 +181,7 @@ pub fn split_paths(first: str) -> Vec<str> {
     let at = first.find(mark) catch { NotFound {} => return [first.clone()] }
     let tail = at + mark.len()
     if first.len() < tail + 5 { return [first.clone()] }
-    let n = std.num.parse_u64(first[tail..tail + 5]) catch { _ => return [first.clone()] }
+    let n = std.num.parse_u64(first[tail..tail + 5]) catch { std.Malformed { .. } | std.Overflow { .. } => return [first.clone()] }
     let out: Vec<str> = []
     for i in 1..=n {
         let num = "$i"

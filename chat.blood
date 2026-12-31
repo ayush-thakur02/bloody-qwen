@@ -1,0 +1,89 @@
+/// Turns user messages into Qwen's chat format and streams replies.
+namespace bloody_qwen.chat
+
+/// How much hidden reasoning the model is asked for.
+@derive(Copy, Eq)
+pub enum Effort { Off, Low, High, Xhigh }
+
+pub fn Effort.parse(s: str) -> Option<Effort> {
+    match s {
+        "off" => .Some(.Off),
+        "low" => .Some(.Low),
+        "high" => .Some(.High),
+        "xhigh" => .Some(.Xhigh),
+        _ => .None,
+    }
+}
+
+pub fn Effort.name(e: Effort) -> str {
+    match e { .Off => "off", .Low => "low", .High => "high", .Xhigh => "xhigh" }
+}
+
+/// Opening tokens of a conversation. `system` may be empty.
+pub fn opening(t: bloody_qwen.tokenizer.Tokenizer, effort: Effort, system: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.encode_with_special("<|im_start|>system\nReasoning effort is set to ${effort.name()}.<|im_end|>\n", mut out)
+    if system.len() > 0 { turn(t, "system", system, mut out) }
+    out
+}
+
+/// One user turn followed by the start of the reply.
+pub fn user_turn(t: bloody_qwen.tokenizer.Tokenizer, effort: Effort, text: str, mut out: Vec<u32>) {
+    turn(t, "user", text, mut out)
+    t.encode_with_special("<|im_start|>assistant\n<think>", mut out)
+    if effort == .Off { t.encode_with_special("</think>", mut out) }
+}
+
+/// The body is encoded without control tokens, so typed `<|im_end|>` cannot end the turn.
+priv fn turn(t: bloody_qwen.tokenizer.Tokenizer, role: str, body: str, mut out: Vec<u32>) {
+    out.push(bloody_qwen.tokenizer.IM_START)
+    t.encode_text("$role\n$body", mut out)
+    out.push(bloody_qwen.tokenizer.IM_END)
+    t.encode_text("\n", mut out)
+}
+
+/// A running conversation: the model state plus tokens produced but not yet evaluated.
+pub struct Session {
+    pub state: bloody_qwen.engine.State
+    pub pending: Vec<u32>
+}
+
+@derive(Copy)
+pub struct Reply {
+    pub prompt_tokens: u64
+    pub tokens: u64
+    pub prompt_ns: u64
+    pub decode_ns: u64
+}
+
+/// Evaluates the pending tokens and streams up to `limit` new ones to standard output.
+pub fn Session.reply(
+    mut s: Session, files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, t: bloody_qwen.tokenizer.Tokenizer,
+    mut pick: bloody_qwen.sampler.Sampler, limit: u64,
+) -> Reply needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let fed = s.pending.len()
+    let logits = bloody_qwen.engine.feed(files, m, mut s.state, s.pending, bloody_qwen.engine.MAX_BATCH)
+    s.pending = []
+    let t1 = std.perf.now_ns()
+    let made: u64 = 0
+    while made < limit {
+        let id = pick.pick(logits)
+        s.pending.push(id)
+        if id == bloody_qwen.tokenizer.IM_END || id == bloody_qwen.tokenizer.END_OF_TEXT { break }
+        std.sys.Stdio.write_out(t.bytes_of(id))?
+        made += 1
+        if made == limit || s.state.pos >= m.cfg.ctx_max { break }
+        logits = bloody_qwen.engine.eval(files, m, mut s.state, [id], true)
+        s.pending = []
+    }
+    Reply { prompt_tokens: fed, tokens: made, prompt_ns: t1 - t0, decode_ns: std.perf.now_ns() - t1 }
+}
+
+/// Closes the assistant turn if the reply was cut short, leaving the session ready for a user turn.
+pub fn Session.end_turn(mut s: Session, t: bloody_qwen.tokenizer.Tokenizer) {
+    if s.pending.len() == 0 || s.pending[s.pending.len() - 1] != bloody_qwen.tokenizer.IM_END {
+        s.pending.push(bloody_qwen.tokenizer.IM_END)
+    }
+    t.encode_text("\n", mut s.pending)
+}

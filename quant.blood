@@ -56,6 +56,9 @@ pub fn Block.new() -> Block {
 }
 
 /// Activations quantized to `i8` with one scale per 32 values, `n` rows of `dim`.
+///
+/// Block `k` of row `t` is block `k * n + t` of `q`, `s` and `b`: a batch product walks them in
+/// order. Row-major storage would put the same block of every row in the same few cache sets.
 pub struct Acts {
     pub n: u64
     pub dim: u64
@@ -63,6 +66,7 @@ pub struct Acts {
     pub s: Vec<f32>
     /// Scaled sum of each 16 quantized values, for the `mn` term.
     pub b: Vec<f32>
+    /// The floats themselves, row by row.
     pub f: Vec<f32>
 }
 
@@ -75,7 +79,9 @@ pub fn Acts.of(x: [f32], n: u64, dim: u64) -> Acts requires dim % 256 == 0 && x.
     // Adding this rounds to an integer that sits in the low mantissa bits.
     let magic = std.simd.f32x8.splat(12582912.0)
     for g in 0..n * dim / 32 {
-        let src = x[g * 32..g * 32 + 32]
+        let block = g / 8
+        let from = block % n * dim + block / n * 256 + g % 8 * 32
+        let src = x[from..from + 32]
         let top = std.simd.f32x8.splat(0.0)
         for j in 0..4u64 { top = std.simd.f32x8.max(top, std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, j * 8))) }
         let m = std.simd.f32x8.reduce_max(top)
@@ -426,7 +432,7 @@ priv fn iq3_s(src: [u8], mut b: Block) requires src.len == 110 {
 /// `sum(w * x)` over one decoded block and block `k` of activation row `t`.
 @inline @overflow(wrap)
 priv fn dot_block(b: Block, a: Acts, t: u64, k: u64) -> f32 {
-    let at = t * a.dim + k * 256
+    let at = (k * a.n + t) * 256
     let q = a.q.view_of()[at..at + 256]
     let s = a.s.view_of()[at / 32..at / 32 + 8]
     let zero = std.simd.i32x8.splat(0)
@@ -614,25 +620,34 @@ priv fn book_row(ty: u32, w: [u8], a: Acts) -> f32 {
 /// Dot product of one `Q8_0` row with one activation row.
 @overflow(wrap)
 priv fn q8_row(w: [u8], a: Acts) -> f32 {
-    let zero = std.simd.i32x8.splat(0)
-    let zi = std.simd.i8x32.splat(0)
-    let zu = std.simd.u8x32.splat(0)
-    let acc = std.simd.f32x8.splat(0.0)
+    // Two sums, so that consecutive groups do not wait for each other.
+    let even = std.simd.f32x8.splat(0.0)
+    let odd = std.simd.f32x8.splat(0.0)
     let q = a.q.view_of()
     let s = a.s.view_of()
-    for g in 0..a.dim / 32 {
-        let src = w[g * 34..g * 34 + 34]
-        let wi = std.simd.i8x32.load(src, 2)
-        let wu = std.simd.u8x32.load(src, 2)
-        let neg = wi < zi
-        let x = std.simd.i8x32.load(q, g * 32)
-        let d = std.simd.u8x32.usdot(
-            zero, std.simd.u8x32.select(neg, std.simd.u8x32.wrapping_sub(zu, wu), wu),
-            std.simd.i8x32.select(neg, std.simd.i8x32.wrapping_sub(zi, x), x),
-        )
-        acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d), std.simd.f32x8.splat(half(src, 0) * s[g]), acc)
+    for g in 0..a.dim / 64 {
+        let src = w[g * 68..g * 68 + 68]
+        let x = q[g * 64..g * 64 + 64]
+        let d0 = std.simd.f32x8.splat(half(src, 0) * s[g * 2])
+        let d1 = std.simd.f32x8.splat(half(src, 34) * s[g * 2 + 1])
+        even = std.simd.f32x8.fma(signed_dot(src, 2, x, 0), d0, even)
+        odd = std.simd.f32x8.fma(signed_dot(src, 36, x, 32), d1, odd)
     }
-    std.simd.f32x8.reduce_add(acc)
+    std.simd.f32x8.reduce_add(even + odd)
+}
+
+/// Lane sums of 32 signed weights times 32 signed activations.
+@inline(always) @overflow(wrap)
+priv fn signed_dot(w: [u8], at: u64, q: [u8], qat: u64) -> simd<f32, 8> {
+    let zi = std.simd.i8x32.splat(0)
+    let zu = std.simd.u8x32.splat(0)
+    let wu = std.simd.u8x32.load(w, at)
+    let neg = std.simd.i8x32.load(w, at) < zi
+    let x = std.simd.i8x32.load(q, qat)
+    std.simd.i32x8.to_f32(std.simd.u8x32.usdot(
+        std.simd.i32x8.splat(0), std.simd.u8x32.select(neg, std.simd.u8x32.wrapping_sub(zu, wu), wu),
+        std.simd.i8x32.select(neg, std.simd.i8x32.wrapping_sub(zi, x), x),
+    ))
 }
 
 /// Dot product of one `Q4_K` or `Q5_K` row with one activation row.

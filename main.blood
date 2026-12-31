@@ -3,6 +3,30 @@ namespace bloody_qwen
 
 @derive(cli.Command)
 pub enum Command {
+    /// Answer one prompt, or hold a conversation read from standard input.
+    @cli.Command(help: "Answer --prompt, or chat over standard input when it is absent")
+    Chat {
+        @cli.Command(value_name: "GGUF", help: "First model file")
+        model: str,
+        @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "Answer this and exit")
+        prompt: Option<str>,
+        @cli.Command(value_name: "TEXT", default: "", help: "System message")
+        system: str,
+        @cli.Command(value_name: "LEVEL", default: "off", help: "Reasoning effort: off, low, high or xhigh")
+        think: str,
+        @cli.Command(help: "Continue --prompt as plain text, without the chat format")
+        raw: bool,
+        @cli.Command(short: "n", value_name: "N", default: "1024", help: "Most tokens per reply")
+        limit: u64,
+        @cli.Command(value_name: "T", default: "1.0", help: "Sampling temperature; 0 always takes the best token")
+        temp: f32,
+        @cli.Command(value_name: "K", default: "20", help: "Sample among the K best tokens; 0 for all")
+        top_k: u64,
+        @cli.Command(value_name: "P", default: "0.95", help: "Sample within this much probability mass")
+        top_p: f32,
+        @cli.Command(last_wins: true, value_name: "N", help: "Random seed (default: from the clock)")
+        seed: Option<u64>,
+    },
     /// Print the ten most likely next tokens of a greedy run over raw token ids, for comparing engines.
     @cli.Command(help: "Greedy run over raw token ids, printing top-10 log-probabilities")
     Eval {
@@ -14,7 +38,7 @@ pub enum Command {
         count: u64,
         @cli.Command(value_name: "IDS", default: "", help: "Feed these ids after the prompt instead of the best ones")
         follow: str,
-        @cli.Command(default: "64", help: "Prompt tokens per batch")
+        @cli.Command(default: "256", help: "Prompt tokens per batch, at most 256")
         batch: u64,
     },
     /// Print the token ids of standard input, one line of ids per call.
@@ -31,21 +55,19 @@ priv fn load(path: str) -> (bloody_qwen.model.Files, bloody_qwen.model.Model) ne
     (move files, move m)
 }
 
-/// Feeds `ids` in batches and returns the logits after the last one.
-priv fn feed(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: bloody_qwen.engine.State, ids: Vec<u32>, batch: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let at: u64 = 0
-    let logits: Vec<f32> = []
-    while at < ids.len() {
-        let to = std.num.min(at + batch, ids.len())
-        logits = bloody_qwen.engine.eval(files, m, mut st, ids.view_of()[at..to], to == ids.len())
-        at = to
-    }
-    logits
-}
-
 /// Prints a load failure for the user and maps it to an exit code.
 priv fn reported(e: bloody_qwen.model.LoadError) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloody-qwen: $e")
+    let why = match e {
+        .BadHeader { file } => "file ${file + 1} is not a readable GGUF file",
+        .WrongArch { arch } => if arch.len() == 0 {
+            "no model description found; pass the first split file (-00001-of-)"
+        } else { "the model is '$arch', but only 'qwen4exp' is supported" },
+        .MissingKey { key } => "the file lacks the setting '$key'",
+        .MissingTensor { name } => "the tensor '$name' is missing; are all split files present?",
+        .BadShape { name } => "'$name' does not have the shape this engine expects",
+        .UnsupportedType { name, ty } => "'$name' uses GGUF type $ty, which is not supported",
+    }
+    std.sys.Stdio.eprintln("bloody-qwen: $why")
     1
 }
 
@@ -63,20 +85,31 @@ priv fn top10(logits: Vec<f32>) -> Vec<(u64, f32)> {
     out
 }
 
-priv fn parse_ids(list: str) -> Vec<u32> {
+/// A token id list with an entry that is not an id of this model.
+struct BadIds { text: str }
+
+priv fn parse_ids(list: str, vocab: u64) -> Vec<u32> fails { BadIds } {
     let ids: Vec<u32> = []
-    for part in list.split(",") { ids.push((std.num.parse_u64(part) catch { _ => continue }).to_u32()) }
+    if list.len() == 0 { return ids }
+    for part in list.split(",") {
+        let id = std.num.parse_u64(part.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail BadIds { text: part.clone() },
+        }
+        if id >= vocab { fail BadIds { text: part.clone() } }
+        ids.push(id.to_u32())
+    }
     ids
 }
 
-priv fn run_eval(path: str, tokens: str, follow: str, count: u64, batch: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
-    let ids = parse_ids(tokens)
-    let forced = parse_ids(follow)
+priv fn run_eval(path: str, tokens: str, follow: str, count: u64, batch: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bloody_qwen.model.LoadError, BadIds } {
     let (files, m) = load(path)?
     defer bloody_qwen.model.Files.close(move files)
+    let ids = parse_ids(tokens, m.cfg.vocab)?
+    let forced = parse_ids(follow, m.cfg.vocab)?
+    if ids.len() == 0 { fail BadIds { text: "" } }
     let st = bloody_qwen.engine.State.new(m)
     let t0 = std.perf.now_ns()
-    let logits = feed(files, m, mut st, ids, batch)
+    let logits = bloody_qwen.engine.feed(files, m, mut st, ids, std.num.clamp(batch, 1, bloody_qwen.engine.MAX_BATCH))
     let t1 = std.perf.now_ns()
     for i in 0..count {
         let top = top10(logits)
@@ -87,6 +120,56 @@ priv fn run_eval(path: str, tokens: str, follow: str, count: u64, batch: u64) ne
     }
     let t2 = std.perf.now_ns()
     std.sys.Stdio.eprintln("prompt ${(t1 - t0) / 1000000} ms, decode ${(t2 - t1) / 1000000} ms")
+}
+
+/// What `chat` was asked to do, apart from the model path and sampling.
+priv struct Talk {
+    prompt: Option<str>
+    system: str
+    effort: bloody_qwen.chat.Effort
+    raw: bool
+    limit: u64
+}
+
+priv fn run_chat(path: str, talk: Talk, mut pick: bloody_qwen.sampler.Sampler) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+    let (files, m) = load(path)?
+    defer bloody_qwen.model.Files.close(move files)
+    let t = bloody_qwen.tokenizer.Tokenizer.load(files.data(0))?
+    let s = bloody_qwen.chat.Session { state: bloody_qwen.engine.State.new(m), pending: [] }
+    if talk.prompt is .Some(text) {
+        if talk.raw { t.encode_with_special(text, mut s.pending) } else {
+            s.pending = bloody_qwen.chat.opening(t, talk.effort, talk.system)
+            bloody_qwen.chat.user_turn(t, talk.effort, text, mut s.pending)
+        }
+        if s.pending.len() == 0 { return }
+        let r = s.reply(files, m, t, mut pick, talk.limit)?
+        std.sys.Stdio.write_out("\n")?
+        report(r)
+        return
+    }
+    s.pending = bloody_qwen.chat.opening(t, talk.effort, talk.system)
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_INPUT))
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let line = lines.next_line() catch {
+            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+            _ => { std.sys.Stdio.eprintln("bloody-qwen: skipped a line that is not UTF-8 or too long"); continue }
+        }
+        let .Some(text) = line else { break }
+        if text.trim().len() == 0 { continue }
+        bloody_qwen.chat.user_turn(t, talk.effort, text, mut s.pending)
+        let r = s.reply(files, m, t, mut pick, talk.limit)?
+        s.end_turn(t)
+        std.sys.Stdio.write_out("\n")?
+        report(r)
+    }
+}
+
+/// Tokens per second to one decimal.
+priv fn per_s(n: u64, ns: u64) -> f64 { (n * 10_000_000_000 / std.num.max(ns, 1)).to_f64() / 10.0 }
+
+priv fn report(r: bloody_qwen.chat.Reply) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[prompt ${r.prompt_tokens} tokens, ${per_s(r.prompt_tokens, r.prompt_ns)}/s; reply ${r.tokens} tokens, ${per_s(r.tokens, r.decode_ns)}/s]")
 }
 
 priv const MAX_INPUT: u64 = 16777216
@@ -108,12 +191,23 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
             match cmd {
+                .Chat { model: path, prompt, system, think, raw, limit, temp, top_k, top_p, seed } => {
+                    let .Some(effort) = bloody_qwen.chat.Effort.parse(think) else {
+                        std.sys.Stdio.eprintln("bloody-qwen: --think takes off, low, high or xhigh")
+                        return 2
+                    }
+                    if raw && prompt is .None { std.sys.Stdio.eprintln("bloody-qwen: --raw needs --prompt"); return 2 }
+                    let rng = std.rand.seeded(seed ?? std.perf.now_ns())
+                    let pick = bloody_qwen.sampler.Sampler { temperature: temp, top_k, top_p, rng }
+                    run_chat(path, Talk { prompt, system, effort, raw, limit }, mut pick)?
+                }
                 .Eval { model: path, tokens, follow, count, batch } => run_eval(path, tokens, follow, count, batch)?,
                 .Tokenize { model: path } => run_tokenize(path)?,
             }
             0
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bloody-qwen: $path: $kind"); 1 },
+            BadIds { text } => { std.sys.Stdio.eprintln("bloody-qwen: '$text' is not a token id of this model"); 2 },
             e => reported(e),
         }
     }
