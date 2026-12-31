@@ -1,0 +1,46 @@
+/// Golden tests: real 256-weight blocks cut from the Qwen4-35B-A3B UD-IQ2_XXS file, with the
+/// floats ggml's own Python codec decodes them to.
+namespace bloody_qwen.quant
+
+test "every block type decodes and multiplies like ggml" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("testdata/blocks.bin")?
+        let act: Vec<f32> = Vec.filled(256, 0.0)
+        row_floats(F32, file.view_of()[0..1024], mut act.view_of_mut())
+        let acts = Acts.of(act.view_of(), 1, 256)
+        let at: u64 = 1024
+        let seen: u64 = 0
+        while at < file.len() {
+            let ty = std.bytes.load_u32_le(file, at)
+            let n = std.bytes.load_u32_le(file, at + 4).to_u64()
+            assert n == block_bytes(ty)
+            let raw = file.view_of()[at + 8..at + 8 + n]
+            let want: Vec<f32> = Vec.filled(256, 0.0)
+            row_floats(F32, file.view_of()[at + 8 + n..at + 8 + n + 1024], mut want.view_of_mut())
+            let got: Vec<f32> = Vec.filled(256, 0.0)
+            row_floats(ty, raw, mut got.view_of_mut())
+            let norm: f32 = 0.0
+            for i in 0..256u64 {
+                let e = got[i] - want[i]
+                assert e < 0.00001 && e > -0.00001
+                norm += want[i] * want[i]
+            }
+            let exact = bloody_qwen.nn.dot(want.view_of(), act.view_of())
+            let out: Vec<f32> = Vec.filled(1, 0.0)
+            mul_rows(ty, raw, acts, mut out.view_of_mut())
+            let d = out[0] - exact
+            // i8 activations: error well under 1% of |w| |x| (|x| is about 16)
+            let bound = norm.sqrt() * 16.0 * 0.01
+            assert d < bound && d > -bound
+            seen += 1
+            at += 8 + n + 1024
+        }
+        assert seen == 12
+    }
+}
+
+test "spread expands bits to bytes" {
+    assert spread(0) == 0
+    assert spread(255) == std.u64.MAX
+    assert spread(0b1000_0001) == 0xFF00_0000_0000_00FF
+}

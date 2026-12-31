@@ -1,0 +1,567 @@
+/// The forward pass: recurrent and KV state, and one function per block of the Qwen4 decoder.
+///
+/// A call evaluates `n` consecutive tokens. Every weight row is decoded once per call and
+/// multiplied by all `n` activations, which is what makes prompt batches cheaper than decoding.
+namespace bloody_qwen.engine
+
+pub const MAX_BATCH: u64 = 64
+
+/// One value head of a gated-delta layer: its `k x v` memory and the batch output it computes.
+pub struct Head {
+    pub s: Vec<f32>
+    pub out: Vec<f32>
+    pub mem: Vec<f32>
+}
+
+pub struct LinearState {
+    /// The last `conv - 1` rows of mixed qkv.
+    pub conv: Vec<f32>
+    pub heads: Vec<Head>
+}
+
+pub struct FullState {
+    /// `[kv_head][pos][head_dim]`, one growing buffer per kv head.
+    pub k: Vec<Vec<f32>>
+    pub v: Vec<Vec<f32>>
+    /// Pooled, normalized and rotated index keys, one per complete token group.
+    pub pool: Vec<f32>
+    /// Sum of the index keys in the unfinished group.
+    pub tail: Vec<f32>
+}
+
+pub struct State {
+    pub pos: u64
+    pub tokens: Vec<u32>
+    /// Per-layer state; a layer of the other kind leaves its entry empty.
+    pub linear: Vec<LinearState>
+    pub full: Vec<FullState>
+    /// The last `3 * (kernel - 1)` rows of normalized n-gram values, oldest first.
+    pub ple: Vec<f32>
+}
+
+pub fn State.new(m: bloody_qwen.model.Model) -> State {
+    let c = m.cfg
+    let linear: Vec<LinearState> = []
+    let full: Vec<FullState> = []
+    let mixed = c.lin_dim * (2 * c.lin_k_heads + c.lin_v_heads)
+    for layer in m.layers {
+        match layer.mix {
+            .Linear(_) => {
+                let heads: Vec<Head> = []
+                for _ in 0..c.lin_v_heads {
+                    heads.push(Head { s: Vec.filled(c.lin_dim * c.lin_dim, 0.0), out: [], mem: Vec.filled(c.lin_dim, 0.0) })
+                }
+                linear.push(LinearState { conv: Vec.filled((c.conv - 1) * mixed, 0.0), heads: move heads })
+                full.push(FullState { k: [], v: [], pool: [], tail: [] })
+            }
+            .Full(_) => {
+                let k: Vec<Vec<f32>> = []
+                let v: Vec<Vec<f32>> = []
+                for _ in 0..c.kv_heads { k.push([]); v.push([]) }
+                full.push(FullState { k: move k, v: move v, pool: [], tail: Vec.filled(c.idx_dim, 0.0) })
+                linear.push(LinearState { conv: [], heads: [] })
+            }
+        }
+    }
+    let wide = c.streams * c.embd
+    let past = (m.ple.conv.len() / wide - 1) * NGRAM
+    State { pos: 0, tokens: [], linear: move linear, full: move full, ple: Vec.filled(past * wide, 0.0) }
+}
+
+/// Largest hashed n-gram, also the dilation of the n-gram convolution.
+priv const NGRAM: u64 = 3
+
+/// `out[t * rows + r] = w[r] . acts[t]`, rows split over the workers.
+priv fn matmul(files: bloody_qwen.model.Files, w: bloody_qwen.model.Tensor, acts: bloody_qwen.quant.Acts) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = acts.n
+    let data = files.data(w.file)
+    let tmp: Vec<f32> = Vec.filled(w.rows * n, 0.0)
+    let step = std.num.max(16, std.num.min(256, w.rows / 32))
+    std.tasks.par_for_chunks_mut<f32>(mut tmp.view_of_mut(), step * n, { ci: u64, mut part: [f32] => {
+        let from = ci * step
+        bloody_qwen.quant.mul_rows(w.ty, w.rows_of(data, from, from + part.len() / n), acts, mut part)
+    } })
+    if n == 1 { return tmp }
+    let out: Vec<f32> = Vec.filled(w.rows * n, 0.0)
+    let rows = w.rows
+    let src = tmp.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), rows, { t: u64, mut part: [f32] => {
+        for r in 0..rows { part[r] = src[r * n + t] }
+    } })
+    out
+}
+
+priv fn grouped_norm(mut x: [f32], weight: [f32], group: u64, eps: f32) {
+    for g in 0..x.len() / group {
+        let w = g * group % weight.len()
+        bloody_qwen.nn.rms_norm(mut x[g * group..(g + 1) * group], weight[w..w + group], eps)
+    }
+}
+
+/// Collapses the residual streams `h` into one input per token. Returns it with the injection logits.
+priv fn hc_mix(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, m: bloody_qwen.model.Mixer, h: Vec<f32>, n: u64) -> (Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    let wide = c.streams * c.embd
+    let x = h.clone()
+    std.tasks.par_for_chunks_mut<f32>(mut x.view_of_mut(), wide, { _t: u64, mut part: [f32] => {
+        grouped_norm(mut part, m.norm.view_of(), c.embd, c.eps)
+    } })
+    let low = matmul(files, m.down, bloody_qwen.quant.Acts.of(x.view_of(), n, wide))
+    let rank = c.hc_rank
+    let cols = m.down.rows
+    let inv = 1.0 / c.streams.to_f32()
+    let lo: Vec<f32> = Vec.filled(n * rank, 0.0)
+    let inject: Vec<f32> = []
+    for t in 0..n {
+        for i in 0..rank { lo[t * rank + i] = low[t * cols + i] * inv }
+        for i in rank..cols { inject.push(2.0 * bloody_qwen.nn.sigmoid(low[t * cols + i] * inv)) }
+    }
+    bloody_qwen.nn.silu_into(mut lo.view_of_mut())
+    let gate = matmul(files, m.up, bloody_qwen.quant.Acts.of(lo.view_of(), n, rank))
+    let out: Vec<f32> = Vec.filled(n * c.embd, 0.0)
+    let gv = gate.view_of()
+    let xv = x.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), c.embd, { t: u64, mut part: [f32] => {
+        for s in 0..c.streams {
+            let at = t * wide + s * c.embd
+            bloody_qwen.nn.add_gated(xv[at..at + c.embd], gv[at..at + c.embd], inv, mut part)
+        }
+    } })
+    (out, inject)
+}
+
+/// Adds a block's output to every residual stream with that stream's weight.
+priv fn hc_combine(c: bloody_qwen.model.Config, mut h: Vec<f32>, out: Vec<f32>, inject: Vec<f32>, n: u64) {
+    for t in 0..n {
+        for s in 0..c.streams {
+            let at = (t * c.streams + s) * c.embd
+            bloody_qwen.nn.axpy(inject[t * c.streams + s], out.view_of()[t * c.embd..(t + 1) * c.embd], mut h.items.slice_mut(at, at + c.embd))
+        }
+    }
+}
+
+/// The `n`-gram table rows of token `at`, following the reference hash: positions beyond a
+/// document boundary (`eos`) or the start of the text hash as `eos`.
+pub fn ngram_rows(p: bloody_qwen.model.Ple, tokens: Vec<u32>, at: u64) -> Vec<u64> {
+    let ids: [u64; 3] = [tokens[at].to_u64(), p.eos.to_u64(), p.eos.to_u64()]
+    for back in 1..NGRAM {
+        if back > at || tokens[at - back] == p.eos { break }
+        ids[back] = tokens[at - back].to_u64()
+    }
+    let rows: Vec<u64> = []
+    let mixed = ids[0] * p.mult[0]
+    for g in 1..NGRAM {
+        mixed = mixed ^ (ids[g] * p.mult[g])
+        for i in 0..p.per_ngram {
+            let j = (g - 1) * p.per_ngram + i
+            rows.push(mixed % p.sizes[j] + p.offsets[j])
+        }
+    }
+    rows
+}
+
+/// Adds the hashed n-gram features to the residual streams.
+priv fn ple_block(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: State, mut h: Vec<f32>, n: u64) needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let p = m.ple
+    let wide = c.streams * c.embd
+    let width = p.table.cols
+    let heads = p.sizes.len()
+    let toks = st.tokens
+    let pos = st.pos
+    let table = files.data(p.table.file)
+    let emb: Vec<f32> = Vec.filled(n * c.embd, 0.0)
+    // Rows come from random places in a table larger than memory, so page faults run in parallel.
+    std.tasks.par_for_chunks_mut<f32>(mut emb.view_of_mut(), c.embd, { t: u64, mut part: [f32] => {
+        let rows = ngram_rows(p, toks, pos + t)
+        for j in 0..heads {
+            bloody_qwen.quant.row_floats(p.table.ty, p.table.rows_of(table, rows[j], rows[j] + 1), mut part[j * width..(j + 1) * width])
+        }
+    } })
+    let acts = bloody_qwen.quant.Acts.of(emb.view_of(), n, c.embd)
+    let key = matmul(files, p.key, acts)
+    let value = matmul(files, p.value, acts)
+    let past = st.ple.len() / wide
+    let hist = st.ple.clone()
+    hist.reserve(n * wide)
+    let gated: Vec<f32> = Vec.filled(n * wide, 0.0)
+    let root = c.embd.to_f32().sqrt()
+    for t in 0..n {
+        let k = key.items.slice_mut(t * wide, (t + 1) * wide)
+        grouped_norm(mut k, p.norm_key.view_of(), c.embd, c.eps)
+        let q = h.view_of()[t * wide..(t + 1) * wide].to_vec()
+        grouped_norm(mut q.view_of_mut(), p.norm_query.view_of(), c.embd, c.eps)
+        for s in 0..c.streams {
+            let a = s * c.embd
+            let g = bloody_qwen.nn.dot(k[a..a + c.embd], q.view_of()[a..a + c.embd]) / root
+            let mag = std.f32.max(if g < 0.0 { -g } else { g }, 0.000001).sqrt()
+            let w = bloody_qwen.nn.sigmoid(if g < 0.0 { -mag } else if g > 0.0 { mag } else { 0.0 })
+            bloody_qwen.nn.axpy(w, value.view_of()[t * c.embd..(t + 1) * c.embd], mut gated.items.slice_mut(t * wide + a, t * wide + a + c.embd))
+        }
+        let row = gated.view_of()[t * wide..(t + 1) * wide].to_vec()
+        grouped_norm(mut row.view_of_mut(), p.norm_conv.view_of(), c.embd, c.eps)
+        for v in row { hist.push(v) }
+    }
+    let kern = p.conv.len() / wide
+    for t in 0..n {
+        let conv: Vec<f32> = Vec.filled(wide, 0.0)
+        for k in 0..kern {
+            let src = (past + t - (kern - 1 - k) * NGRAM) * wide
+            for i in 0..wide { conv[i] = conv[i] + p.conv[i * kern + k] * hist[src + i] }
+        }
+        bloody_qwen.nn.silu_into(mut conv.view_of_mut())
+        let dst = h.items.slice_mut(t * wide, (t + 1) * wide)
+        bloody_qwen.nn.axpy(1.0, conv.view_of(), mut dst)
+        bloody_qwen.nn.axpy(1.0, gated.view_of()[t * wide..(t + 1) * wide], mut dst)
+    }
+    st.ple = hist.view_of()[n * wide..(n + past) * wide].to_vec()
+}
+
+/// One value head over the batch: decay, delta-rule write, then read, token by token.
+priv fn delta_head(mut hd: Head, i: u64, n: u64, c: bloody_qwen.model.Config, qkv: [f32], beta: [f32], decay: [f32]) {
+    let d = c.lin_dim
+    let kd = c.lin_k_heads * d
+    let mixed = 2 * kd + c.lin_v_heads * d
+    let kh = i % c.lin_k_heads
+    hd.out = Vec.filled(n * d, 0.0)
+    let root = 1.0 / d.to_f32().sqrt()
+    for t in 0..n {
+        let q = qkv[t * mixed + kh * d..t * mixed + (kh + 1) * d]
+        let k = qkv[t * mixed + kd + kh * d..t * mixed + kd + (kh + 1) * d]
+        let v = qkv[t * mixed + 2 * kd + i * d..t * mixed + 2 * kd + (i + 1) * d]
+        let dec = decay[t * c.lin_v_heads + i]
+        let b = beta[t * c.lin_v_heads + i]
+        for j in 0..d { hd.mem[j] = 0.0 }
+        for r in 0..d { bloody_qwen.nn.axpy(k[r] * dec, hd.s.view_of()[r * d..(r + 1) * d], mut hd.mem.view_of_mut()) }
+        for j in 0..d { hd.mem[j] = (v[j] - hd.mem[j]) * b }
+        let out = hd.out.items.slice_mut(t * d, (t + 1) * d)
+        for r in 0..d {
+            bloody_qwen.nn.decay_write_read(dec, k[r], q[r] * root, hd.mem.view_of(), mut hd.s.items.slice_mut(r * d, (r + 1) * d), mut out)
+        }
+    }
+}
+
+priv fn linear_block(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Linear, mut st: LinearState, x: Vec<f32>, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = c.lin_dim
+    let kd = c.lin_k_heads * d
+    let vh = c.lin_v_heads
+    let vd = vh * d
+    let mixed = 2 * kd + vd
+    let acts = bloody_qwen.quant.Acts.of(x.view_of(), n, c.embd)
+    let qkvz = matmul(files, w.qkvz, acts)
+    let ba = matmul(files, w.beta_alpha, acts)
+    let cols = mixed + vd
+    let past = c.conv - 1
+    let hist = st.conv.clone()
+    hist.reserve(n * mixed)
+    for t in 0..n { bloody_qwen.nn.push_all(mut hist, qkvz.view_of()[t * cols..t * cols + mixed]) }
+    let qkv: Vec<f32> = Vec.filled(n * mixed, 0.0)
+    let hv = hist.view_of()
+    std.tasks.par_for_chunks_mut<f32>(mut qkv.view_of_mut(), mixed, { t: u64, mut part: [f32] => {
+        bloody_qwen.nn.conv4(hv[t * mixed..(t + past + 1) * mixed], w.conv.view_of(), mut part)
+        bloody_qwen.nn.silu_into(mut part)
+        for h in 0..2 * c.lin_k_heads { bloody_qwen.nn.l2_norm(mut part[h * d..(h + 1) * d], 0.000001) }
+    } })
+    st.conv = hist.view_of()[n * mixed..(n + past) * mixed].to_vec()
+    let beta: Vec<f32> = Vec.filled(n * vh, 0.0)
+    let decay: Vec<f32> = Vec.filled(n * vh, 0.0)
+    for t in 0..n {
+        for i in 0..vh {
+            beta[t * vh + i] = bloody_qwen.nn.sigmoid(ba[t * 2 * vh + i])
+            decay[t * vh + i] = (w.a[i] * bloody_qwen.nn.softplus(ba[t * 2 * vh + vh + i] + w.dt[i])).exp()
+        }
+    }
+    let qv = qkv.view_of()
+    let bv = beta.view_of()
+    let dv = decay.view_of()
+    let zv = qkvz.view_of()
+    std.tasks.par_for_chunks_mut<Head>(mut st.heads.view_of_mut(), 1, { i: u64, mut part: [Head] => {
+        delta_head(mut part[0], i, n, c, qv, bv, dv)
+        for t in 0..n {
+            let o = part[0].out.items.slice_mut(t * d, (t + 1) * d)
+            bloody_qwen.nn.rms_norm(mut o, w.norm.view_of(), c.eps)
+            let z = t * cols + mixed + i * d
+            bloody_qwen.nn.mul_sigmoid(mut o, zv[z..z + d])
+        }
+    } })
+    let y: Vec<f32> = Vec.with_capacity(n * vd)
+    for t in 0..n { for i in 0..vh { bloody_qwen.nn.push_all(mut y, st.heads[i].out.view_of()[t * d..(t + 1) * d]) } }
+    matmul(files, w.out, bloody_qwen.quant.Acts.of(y.view_of(), n, vd))
+}
+
+/// Cosines then sines of the rotary angles at `pos`.
+priv fn rope_at(c: bloody_qwen.model.Config, pos: u64) -> Vec<f32> {
+    let half = c.rope_dim / 2
+    let out: Vec<f32> = Vec.filled(2 * half, 0.0)
+    for i in 0..half {
+        let inv = 1.0 / c.rope_base.to_f64().pow(2.0 * i.to_f64() / c.rope_dim.to_f64())
+        let a = pos.to_f64() * inv
+        out[i] = a.cos().to_f32()
+        out[half + i] = a.sin().to_f32()
+    }
+    out
+}
+
+/// Rotates the first `rope_dim` values of `x`; the rest pass through.
+priv fn rotate(mut x: [f32], cs: [f32]) {
+    let half = cs.len() / 2
+    for i in 0..half {
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = a * cs[i] - b * cs[half + i]
+        x[i + half] = b * cs[i] + a * cs[half + i]
+    }
+}
+
+/// Positions one query may attend to, as `[from, to)` runs: every token while they fit in the
+/// index budget, otherwise the best-scoring complete groups plus the unfinished one.
+pub fn select_runs(c: bloody_qwen.model.Config, pool: [f32], q: [f32], pos: u64) -> Vec<(u64, u64)> {
+    let g = c.idx_group
+    let groups = (pos + 1) / g
+    let budget = c.idx_budget / g
+    if groups <= budget { return [(0, pos + 1)] }
+    let scored: Vec<(f32, u64)> = Vec.with_capacity(groups)
+    for i in 0..groups {
+        let key = pool[i * c.idx_dim..(i + 1) * c.idx_dim]
+        let s: f32 = 0.0
+        for h in 0..c.idx_heads { s += std.f32.max(bloody_qwen.nn.dot(q[h * c.idx_dim..(h + 1) * c.idx_dim], key), 0.0) }
+        scored.push((s, i))
+    }
+    // Highest score first, earlier group on ties.
+    scored.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let picked: Vec<u64> = []
+    for i in 0..budget { picked.push(scored[i].1) }
+    picked.sort()
+    let runs: Vec<(u64, u64)> = []
+    let from = picked[0]
+    let prev = from
+    for i in 1..budget {
+        if picked[i] != prev + 1 { runs.push((from * g, (prev + 1) * g)); from = picked[i] }
+        prev = picked[i]
+    }
+    runs.push((from * g, (prev + 1) * g))
+    if groups * g <= pos { runs.push((groups * g, pos + 1)) }
+    runs
+}
+
+priv fn full_block(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Full, mut st: FullState, x: Vec<f32>, n: u64, pos: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let hd = c.head_dim
+    let acts = bloody_qwen.quant.Acts.of(x.view_of(), n, c.embd)
+    let qg = matmul(files, w.q, acts)
+    let k = matmul(files, w.k, acts)
+    let v = matmul(files, w.v, acts)
+    let iq = matmul(files, w.idx_q, acts)
+    let ik = matmul(files, w.idx_k, acts)
+    let qcols = c.heads * hd * 2
+    let icols = c.idx_heads * c.idx_dim
+    let runs: Vec<Vec<(u64, u64)>> = []
+    for t in 0..n {
+        let p = pos + t
+        let cs = rope_at(c, p)
+        for h in 0..c.heads {
+            let at = t * qcols + h * hd * 2
+            let q = qg.items.slice_mut(at, at + hd)
+            bloody_qwen.nn.rms_norm(mut q, w.q_norm.view_of(), c.eps)
+            rotate(mut q, cs.view_of())
+        }
+        for h in 0..c.kv_heads {
+            let at = (t * c.kv_heads + h) * hd
+            let kk = k.items.slice_mut(at, at + hd)
+            bloody_qwen.nn.rms_norm(mut kk, w.k_norm.view_of(), c.eps)
+            rotate(mut kk, cs.view_of())
+            bloody_qwen.nn.push_all(mut st.k[h], k.view_of()[at..at + hd])
+            bloody_qwen.nn.push_all(mut st.v[h], v.view_of()[at..at + hd])
+        }
+        for h in 0..c.idx_heads {
+            let at = t * icols + h * c.idx_dim
+            let q = iq.items.slice_mut(at, at + c.idx_dim)
+            bloody_qwen.nn.rms_norm(mut q, w.idx_q_norm.view_of(), c.eps)
+            rotate(mut q, cs.view_of())
+        }
+        bloody_qwen.nn.axpy(1.0, ik.view_of()[t * c.idx_dim..(t + 1) * c.idx_dim], mut st.tail.view_of_mut())
+        if (p + 1) % c.idx_group == 0 {
+            let key: Vec<f32> = st.tail.clone()
+            for i in 0..c.idx_dim { key[i] = key[i] / c.idx_group.to_f32(); st.tail[i] = 0.0 }
+            bloody_qwen.nn.rms_norm(mut key.view_of_mut(), w.idx_k_norm.view_of(), c.eps)
+            let start = rope_at(c, p + 1 - c.idx_group)
+            rotate(mut key.view_of_mut(), start.view_of())
+            bloody_qwen.nn.push_all(mut st.pool, key.view_of())
+        }
+        runs.push(select_runs(c, st.pool.view_of(), iq.view_of()[t * icols..(t + 1) * icols], p))
+    }
+    let y: Vec<f32> = Vec.filled(n * c.heads * hd, 0.0)
+    let qv = qg.view_of()
+    let share = c.heads / c.kv_heads
+    let scale = 1.0 / hd.to_f32().sqrt()
+    let ks = st.k
+    let vs = st.v
+    std.tasks.par_for_chunks_mut<f32>(mut y.view_of_mut(), hd, { j: u64, mut part: [f32] => {
+        let t = j / c.heads
+        let h = j % c.heads
+        let at = t * qcols + h * hd * 2
+        let q = qv[at..at + hd]
+        let kk = ks[h / share].view_of()
+        let vv = vs[h / share].view_of()
+        let score: Vec<f32> = Vec.with_capacity(pos + t + 1)
+        for r in runs[t] {
+            for p in r.0..r.1 { score.push(bloody_qwen.nn.dot(q, kk[p * hd..(p + 1) * hd]) * scale) }
+        }
+        bloody_qwen.nn.softmax(mut score.view_of_mut())
+        let i: u64 = 0
+        for r in runs[t] {
+            for p in r.0..r.1 { bloody_qwen.nn.axpy(score[i], vv[p * hd..(p + 1) * hd], mut part); i += 1 }
+        }
+        bloody_qwen.nn.mul_sigmoid(mut part, qv[at + hd..at + 2 * hd])
+    } })
+    matmul(files, w.out, bloody_qwen.quant.Acts.of(y.view_of(), n, c.heads * hd))
+}
+
+/// One expert (or, at index `experts`, the shared one) and the tokens routed to it.
+pub struct Job {
+    pub expert: u64
+    pub toks: Vec<u64>
+    pub weight: Vec<f32>
+    pub hidden: Vec<f32>
+}
+
+/// Softmax router: every token's top experts with weights renormalized to sum to one.
+priv fn route(c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, n: u64) -> Vec<Job> {
+    let by: Vec<Job> = []
+    for e in 0..c.experts + 1 { by.push(Job { expert: e, toks: [], weight: [], hidden: [] }) }
+    let p: Vec<f32> = Vec.filled(c.experts, 0.0)
+    for t in 0..n {
+        let xt = x.view_of()[t * c.embd..(t + 1) * c.embd]
+        for e in 0..c.experts { p[e] = bloody_qwen.nn.dot(xt, w.router.view_of()[e * c.embd..(e + 1) * c.embd]) }
+        bloody_qwen.nn.softmax(mut p.view_of_mut())
+        let top: Vec<u64> = []
+        let sum: f32 = 0.0
+        for _ in 0..c.experts_used {
+            let best: u64 = 0
+            let bv: f32 = -1.0
+            for e in 0..c.experts { if p[e] > bv { bv = p[e]; best = e } }
+            top.push(best)
+            sum += bv
+            by[best].weight.push(bv)
+            by[best].toks.push(t)
+            p[best] = -2.0
+        }
+        for e in top {
+            let last = by[e].weight.len() - 1
+            by[e].weight[last] = by[e].weight[last] / sum
+        }
+        by[c.experts].toks.push(t)
+        by[c.experts].weight.push(bloody_qwen.nn.sigmoid(bloody_qwen.nn.dot(xt, w.shared_gate.view_of())))
+    }
+    let jobs: Vec<Job> = []
+    for j in move by { if j.toks.len() > 0 { jobs.push(move j) } }
+    jobs
+}
+
+priv fn moe_block(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ff = c.expert_ff
+    let jobs = route(c, w, x, n)
+    if n == 1 { return moe_one(files, c, w, x, jobs) }
+    let xv = x.view_of()
+    std.tasks.par_for_chunks_mut<Job>(mut jobs.view_of_mut(), 1, { _i: u64, mut part: [Job] => {
+        let k = part[0].toks.len()
+        let e = part[0].expert
+        let shared = e == c.experts
+        let base = if shared { 0 } else { e }
+        let inp: Vec<f32> = Vec.with_capacity(k * c.embd)
+        for t in part[0].toks { bloody_qwen.nn.push_all(mut inp, xv[t * c.embd..(t + 1) * c.embd]) }
+        let acts = bloody_qwen.quant.Acts.of(inp.view_of(), k, c.embd)
+        let tg = if shared { w.sh_gate } else { w.gate }
+        let tu = if shared { w.sh_up } else { w.up }
+        let td = if shared { w.sh_down } else { w.down }
+        let g: Vec<f32> = Vec.filled(ff * k, 0.0)
+        let u: Vec<f32> = Vec.filled(ff * k, 0.0)
+        bloody_qwen.quant.mul_rows(tg.ty, tg.rows_of(files.data(tg.file), base * ff, (base + 1) * ff), acts, mut g.view_of_mut())
+        bloody_qwen.quant.mul_rows(tu.ty, tu.rows_of(files.data(tu.file), base * ff, (base + 1) * ff), acts, mut u.view_of_mut())
+        bloody_qwen.nn.silu_into(mut g.view_of_mut())
+        let mid: Vec<f32> = Vec.filled(ff * k, 0.0)
+        for r in 0..ff { for j in 0..k { mid[j * ff + r] = g[r * k + j] * u[r * k + j] } }
+        part[0].hidden = Vec.filled(c.embd * k, 0.0)
+        bloody_qwen.quant.mul_rows(
+            td.ty, td.rows_of(files.data(td.file), base * c.embd, (base + 1) * c.embd),
+            bloody_qwen.quant.Acts.of(mid.view_of(), k, ff), mut part[0].hidden.view_of_mut(),
+        )
+    } })
+    let out: Vec<f32> = Vec.filled(n * c.embd, 0.0)
+    for j in jobs {
+        let k = j.toks.len()
+        for i in 0..k {
+            let at = j.toks[i] * c.embd
+            for r in 0..c.embd { out[at + r] = out[at + r] + j.weight[i] * j.hidden[r * k + i] }
+        }
+    }
+    out
+}
+
+/// The single-token path: rows of all chosen experts are spread over the workers, which balances
+/// nine experts over any number of threads.
+priv fn moe_one(files: bloody_qwen.model.Files, c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, jobs: Vec<Job>) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ff = c.expert_ff
+    let acts = bloody_qwen.quant.Acts.of(x.view_of(), 1, c.embd)
+    let m = jobs.len()
+    let step: u64 = 128
+    let mid: Vec<f32> = Vec.filled(m * ff, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut mid.view_of_mut(), step, { i: u64, mut part: [f32] => {
+        let e = jobs[i * step / ff].expert
+        let shared = e == c.experts
+        let row = i * step % ff + (if shared { 0 } else { e * ff })
+        let tg = if shared { w.sh_gate } else { w.gate }
+        let tu = if shared { w.sh_up } else { w.up }
+        let u: [f32; 128] = [0.0; 128]
+        bloody_qwen.quant.mul_rows(tg.ty, tg.rows_of(files.data(tg.file), row, row + step), acts, mut part)
+        bloody_qwen.quant.mul_rows(tu.ty, tu.rows_of(files.data(tu.file), row, row + step), acts, mut u)
+        bloody_qwen.nn.silu_into(mut part)
+        for r in 0..step { part[r] = part[r] * u[r] }
+    } })
+    let hid: Vec<bloody_qwen.quant.Acts> = []
+    for j in 0..m { hid.push(bloody_qwen.quant.Acts.of(mid.view_of()[j * ff..(j + 1) * ff], 1, ff)) }
+    let out: Vec<f32> = Vec.filled(c.embd, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), step, { i: u64, mut part: [f32] => {
+        let tmp: [f32; 128] = [0.0; 128]
+        for j in 0..m {
+            let shared = jobs[j].expert == c.experts
+            let td = if shared { w.sh_down } else { w.down }
+            let row = i * step + (if shared { 0 } else { jobs[j].expert * c.embd })
+            bloody_qwen.quant.mul_rows(td.ty, td.rows_of(files.data(td.file), row, row + step), hid[j], mut tmp)
+            bloody_qwen.nn.axpy(jobs[j].weight[0], tmp, mut part)
+        }
+    } })
+    out
+}
+
+/// Runs `tokens` (at most [[MAX_BATCH]]) after everything already in `st` and returns the logits
+/// of the last one, or nothing when `want` is false.
+pub fn eval(files: bloody_qwen.model.Files, m: bloody_qwen.model.Model, mut st: State, tokens: [u32], want: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.cfg
+    let n = tokens.len()
+    let wide = c.streams * c.embd
+    let h: Vec<f32> = Vec.with_capacity(n * wide)
+    let row: Vec<f32> = Vec.filled(c.embd, 0.0)
+    for t in 0..n {
+        let id = tokens[t].to_u64()
+        st.tokens.push(tokens[t])
+        bloody_qwen.quant.row_floats(m.embd.ty, m.embd.rows_of(files.data(m.embd.file), id, id + 1), mut row.view_of_mut())
+        for _ in 0..c.streams { bloody_qwen.nn.push_all(mut h, row.view_of()) }
+    }
+    for il in 0..c.layers {
+        if il == m.ple.layer { ple_block(files, m, mut st, mut h, n) }
+        let layer = m.layers.get_view(il) ?? return []
+        let (x, inject) = hc_mix(files, c, layer.attn_hc, h, n)
+        let pos = st.pos
+        let y = match layer.mix {
+            .Linear(w) => linear_block(files, c, w, mut st.linear[il], x, n),
+            .Full(w) => full_block(files, c, w, mut st.full[il], x, n, pos),
+        }
+        hc_combine(c, mut h, y, inject, n)
+        let (x2, inject2) = hc_mix(files, c, layer.ffn_hc, h, n)
+        hc_combine(c, mut h, moe_block(files, c, layer.moe, x2, n), inject2, n)
+    }
+    st.pos += n
+    if !want { return [] }
+    let last = h.view_of()[(n - 1) * wide..n * wide].to_vec()
+    let (x, _) = hc_mix(files, c, m.out_hc, last, 1)
+    matmul(files, m.output, bloody_qwen.quant.Acts.of(x.view_of(), 1, c.embd))
+}

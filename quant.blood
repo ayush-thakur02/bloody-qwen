@@ -1,0 +1,458 @@
+/// Block decoders for GGUF weight types and the one integer micro-kernel they share.
+///
+/// Every supported block of 256 weights decodes to `w[i] = mag[i] * (sgn[i] ? -1 : 1) * sc - mn`,
+/// with `mag` unsigned bytes, one `sc` per 16 weights and one `mn` per 16 weights. A matrix
+/// product then needs a single `u8 * i8` dot kernel, whatever the file's quantization mix.
+namespace bloody_qwen.quant
+
+pub const F32: u32 = 0
+pub const F16: u32 = 1
+pub const Q8_0: u32 = 8
+pub const Q4_K: u32 = 12
+pub const Q5_K: u32 = 13
+pub const Q6_K: u32 = 14
+pub const IQ2_XXS: u32 = 16
+pub const IQ2_XS: u32 = 17
+pub const IQ3_XXS: u32 = 18
+pub const IQ4_NL: u32 = 20
+pub const IQ3_S: u32 = 21
+pub const IQ2_S: u32 = 22
+pub const BF16: u32 = 30
+
+/// Bytes of 256 consecutive weights, or 0 for a type this engine cannot run.
+pub fn block_bytes(ty: u32) -> u64 {
+    match ty {
+        0 => 1024,
+        1 | 30 => 512,
+        8 => 272,
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        16 => 66,
+        17 => 74,
+        18 => 98,
+        20 => 144,
+        21 => 110,
+        22 => 82,
+        _ => 0,
+    }
+}
+
+pub fn is_float(ty: u32) -> bool { ty == F32 || ty == F16 || ty == BF16 }
+
+/// One decoded block of 256 weights.
+pub struct Block {
+    pub mag: [u8; 256]
+    pub sgn: [u8; 256]
+    /// Scale per `i32` lane of the kernel: 8 per 32 weights, equal within each 16.
+    pub sc: [f32; 64]
+    pub mn: [f32; 16]
+    pub signed: bool
+    pub shifted: bool
+}
+
+pub fn Block.new() -> Block {
+    Block { mag: [0; 256], sgn: [0; 256], sc: [0.0; 64], mn: [0.0; 16], signed: false, shifted: false }
+}
+
+/// Activations quantized to `i8` with one scale per 32 values, `n` rows of `dim`.
+pub struct Acts {
+    pub n: u64
+    pub dim: u64
+    pub q: Vec<u8>
+    pub s: Vec<f32>
+    /// Scaled sum of each 16 quantized values, for the `mn` term.
+    pub b: Vec<f32>
+    pub f: Vec<f32>
+}
+
+/// Quantizes `x` (`n` rows of `dim`, `dim` a multiple of 256). Keeps the floats for float weights.
+@overflow(wrap)
+pub fn Acts.of(x: [f32], n: u64, dim: u64) -> Acts requires dim % 256 == 0 && x.len == n * dim {
+    let q: Vec<u8> = Vec.filled(n * dim, 0)
+    let s: Vec<f32> = Vec.filled(n * dim / 32, 0.0)
+    let b: Vec<f32> = Vec.filled(n * dim / 16, 0.0)
+    let magic: f32 = 12582912.0
+    for g in 0..n * dim / 32 {
+        let src = x[g * 32..g * 32 + 32]
+        let m: f32 = 0.0
+        for v in src { let a = if v < 0.0 { -v } else { v }; if a > m { m = a } }
+        if m > 0.0 {
+            let scale = m / 127.0
+            let inv = 127.0 / m
+            s[g] = scale
+            let dst = q.items.slice_mut(g * 32, g * 32 + 32)
+            for h in 0..2u64 {
+                let sum: u32 = 0
+                for i in 0..16u64 {
+                    let bits = (src[h * 16 + i] * inv + magic).to_bits()
+                    dst[h * 16 + i] = (bits & 255).to_u8()
+                    sum += bits - 0x4B40_0000
+                }
+                b[g * 2 + h] = scale * i32_of_bits(sum).to_f32()
+            }
+        }
+    }
+    Acts { n, dim, q, s, b, f: x.to_vec() }
+}
+
+@inline @overflow(wrap)
+priv fn i32_of_bits(x: u32) -> i32 {
+    if x < 0x8000_0000 { x.to_i32() } else { -((0 - x).to_i32()) }
+}
+
+@inline
+priv fn half(src: [u8], at: u64) -> f32 { std.f16.from_bits(std.bytes.load_u16_le(src, at)).to_f32() }
+
+/// Expands bit `i` of `bits` to byte `i` as `0x00` or `0xFF`.
+@inline(always) @overflow(wrap)
+pub fn spread(bits: u64) -> u64 {
+    let one = (bits * 0x0101_0101_0101_0101) & 0x8040_2010_0804_0201
+    (((one + 0x7f7f_7f7f_7f7f_7f7f) >> 7) & 0x0101_0101_0101_0101) * 255
+}
+
+/// Seven explicit sign bits plus an even-parity eighth.
+@inline(always)
+priv fn sign7(bits: u64) -> u64 {
+    let v = bits & 127
+    spread(v | ((v.popcount() & 1) << 7))
+}
+
+@inline(always)
+priv fn put4(mut dst: [u8; 256], g: u64, x: [u64; 4]) {
+    std.simd.u64x4.store(std.simd.u64x4.from_array(x), mut dst, g * 32)
+}
+
+@inline(always)
+priv fn fill8(mut sc: [f32; 64], g: u64, lo: f32, hi: f32) {
+    let v = std.simd.f32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
+    std.simd.f32x8.store_slice(v, mut sc, g * 8)
+}
+
+/// Decodes the 256 weights at `src` into `b`. `src` holds exactly [[block_bytes]] bytes.
+pub fn decode(ty: u32, src: [u8], mut b: Block) {
+    match ty {
+        8 => q8_0(src, mut b),
+        12 => q45_k(src, mut b, false),
+        13 => q45_k(src, mut b, true),
+        14 => q6_k(src, mut b),
+        16 => iq2_xxs(src, mut b),
+        17 => iq2_xs(src, mut b),
+        18 => iq3_xxs(src, mut b),
+        20 => iq4_nl(src, mut b),
+        21 => iq3_s(src, mut b),
+        22 => iq2_s(src, mut b),
+        _ => floats(ty, src, mut b),
+    }
+}
+
+/// Float types never reach the integer kernel.
+@cold
+priv fn floats(_ty: u32, _src: [u8], mut b: Block) { b.signed = false; assert false }
+
+priv fn q8_0(src: [u8], mut b: Block) requires src.len == 272 {
+    b.signed = true
+    b.shifted = false
+    let zi = std.simd.i8x32.splat(0)
+    let zu = std.simd.u8x32.splat(0)
+    let neg = std.simd.i8x32.splat(-1)
+    for g in 0..8u64 {
+        let at = g * 34
+        let d = half(src, at)
+        let wi = std.simd.i8x32.load(src, at + 2)
+        let wu = std.simd.u8x32.load(src, at + 2)
+        let m = wi < zi
+        std.simd.u8x32.store(std.simd.u8x32.select(m, std.simd.u8x32.wrapping_sub(zu, wu), wu), mut b.mag, g * 32)
+        std.simd.i8x32.store(std.simd.i8x32.select(m, neg, zi), mut b.sgn, g * 32)
+        fill8(mut b.sc, g, d, d)
+    }
+}
+
+priv const NL_MAG: [u8; 32] = [
+    127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113,
+    127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113,
+]
+
+priv fn iq4_nl(src: [u8], mut b: Block) requires src.len == 144 {
+    b.signed = true
+    b.shifted = false
+    let tbl = std.simd.u8x32.from_array(NL_MAG)
+    let eight = std.simd.u8x32.splat(8)
+    let zi = std.simd.i8x32.splat(0)
+    let neg = std.simd.i8x32.splat(-1)
+    for g in 0..8u64 {
+        let at = g * 18
+        let d = half(src, at)
+        let idx: [u8; 32] = [0; 32]
+        for i in 0..16u64 {
+            let v = src[at + 2 + i]
+            idx[i] = v & 15
+            idx[i + 16] = v >> 4
+        }
+        let iv = std.simd.u8x32.from_array(idx)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(tbl, iv), mut b.mag, g * 32)
+        std.simd.i8x32.store(std.simd.i8x32.select(iv < eight, neg, zi), mut b.sgn, g * 32)
+        fill8(mut b.sc, g, d, d)
+    }
+}
+
+/// Q4_K and Q5_K: 8 groups of 32 with 6-bit scales and mins packed in 12 bytes.
+priv fn q45_k(src: [u8], mut b: Block, five: bool) {
+    b.signed = false
+    b.shifted = true
+    let d = half(src, 0)
+    let dmin = half(src, 2)
+    let lo4 = std.simd.u8x32.splat(15)
+    let sixteen = std.simd.u8x32.splat(16)
+    let zero = std.simd.u8x32.splat(0)
+    let qs: u64 = if five { 48 } else { 16 }
+    for g in 0..8u64 {
+        let s = src[4 + g % 4]
+        let m = src[8 + g % 4]
+        let hi = src[12 + g % 4]
+        let sc: u8 = if g < 4 { s & 63 } else { (hi & 15) | ((s >> 6) << 4) }
+        let mi: u8 = if g < 4 { m & 63 } else { (hi >> 4) | ((m >> 6) << 4) }
+        let f = d * sc.to_f32()
+        fill8(mut b.sc, g, f, f)
+        let mf = dmin * mi.to_f32()
+        b.mn[g * 2] = mf
+        b.mn[g * 2 + 1] = mf
+        let raw = std.simd.u8x32.load(src, qs + (g / 2) * 32)
+        let q = if g % 2 == 0 { raw & lo4 } else { (raw >> 4) & lo4 }
+        if five {
+            let bit = std.simd.u8x32.splat(1u8 << g.to_u8())
+            let h = std.simd.u8x32.load(src, 16) & bit
+            q = q | std.simd.u8x32.select(h == zero, zero, sixteen)
+        }
+        std.simd.u8x32.store(q, mut b.mag, g * 32)
+    }
+}
+
+priv fn q6_k(src: [u8], mut b: Block) requires src.len == 210 {
+    b.signed = false
+    b.shifted = true
+    let d = half(src, 208)
+    let lo4 = std.simd.u8x32.splat(15)
+    let three = std.simd.u8x32.splat(3)
+    for g in 0..8u64 {
+        let half_at = g / 4
+        let k = g % 4
+        let raw = std.simd.u8x32.load(src, half_at * 64 + (k % 2) * 32)
+        let h = std.simd.u8x32.load(src, 128 + half_at * 32)
+        let lo = if k < 2 { raw & lo4 } else { (raw >> 4) & lo4 }
+        let top = match k {
+            0 => h & three,
+            1 => (h >> 2) & three,
+            2 => (h >> 4) & three,
+            _ => (h >> 6) & three,
+        }
+        std.simd.u8x32.store(lo | (top << 4), mut b.mag, g * 32)
+        let s0 = d * signed8(src[192 + g * 2])
+        let s1 = d * signed8(src[193 + g * 2])
+        fill8(mut b.sc, g, s0, s1)
+        b.mn[g * 2] = s0 * 32.0
+        b.mn[g * 2 + 1] = s1 * 32.0
+    }
+}
+
+@inline
+priv fn signed8(x: u8) -> f32 { if x < 128 { x.to_f32() } else { x.to_f32() - 256.0 } }
+
+priv fn iq2_xxs(src: [u8], mut b: Block) requires src.len == 66 {
+    b.signed = true
+    b.shifted = false
+    let d = half(src, 0) * 0.125
+    for g in 0..8u64 {
+        let w = std.bytes.load_u64_le(src, 2 + g * 8)
+        let s = w >> 32
+        let f = d * (2 * (s >> 28) + 1).to_f32()
+        fill8(mut b.sc, g, f, f)
+        put4(mut b.mag, g, [
+            bloody_qwen.grids.IQ2XXS[w & 255], bloody_qwen.grids.IQ2XXS[(w >> 8) & 255],
+            bloody_qwen.grids.IQ2XXS[(w >> 16) & 255], bloody_qwen.grids.IQ2XXS[(w >> 24) & 255],
+        ])
+        put4(mut b.sgn, g, [sign7(s), sign7(s >> 7), sign7(s >> 14), sign7(s >> 21)])
+    }
+}
+
+priv fn iq2_xs(src: [u8], mut b: Block) requires src.len == 74 {
+    b.signed = true
+    b.shifted = false
+    let d = half(src, 0) * 0.125
+    for g in 0..8u64 {
+        let w = std.bytes.load_u64_le(src, 2 + g * 8)
+        let sc = src[66 + g].to_u64()
+        fill8(mut b.sc, g, d * (2 * (sc & 15) + 1).to_f32(), d * (2 * (sc >> 4) + 1).to_f32())
+        let mag: [u64; 4] = [0; 4]
+        let sgn: [u64; 4] = [0; 4]
+        for l in 0..4u64 {
+            let q = (w >> (l * 16)) & 0xffff
+            mag[l] = bloody_qwen.grids.IQ2XS[q & 511]
+            sgn[l] = sign7(q >> 9)
+        }
+        put4(mut b.mag, g, mag)
+        put4(mut b.sgn, g, sgn)
+    }
+}
+
+priv fn iq2_s(src: [u8], mut b: Block) requires src.len == 82 {
+    b.signed = true
+    b.shifted = false
+    let d = half(src, 0) * 0.125
+    for g in 0..8u64 {
+        let qh = src[66 + g].to_u64()
+        let sc = src[74 + g].to_u64()
+        fill8(mut b.sc, g, d * (2 * (sc & 15) + 1).to_f32(), d * (2 * (sc >> 4) + 1).to_f32())
+        let mag: [u64; 4] = [0; 4]
+        let sgn: [u64; 4] = [0; 4]
+        for l in 0..4u64 {
+            let q = src[2 + g * 4 + l].to_u64() | (((qh >> (2 * l)) & 3) << 8)
+            mag[l] = bloody_qwen.grids.IQ2S[q & 1023]
+            sgn[l] = spread(src[34 + g * 4 + l].to_u64())
+        }
+        put4(mut b.mag, g, mag)
+        put4(mut b.sgn, g, sgn)
+    }
+}
+
+priv fn iq3_xxs(src: [u8], mut b: Block) requires src.len == 98 {
+    b.signed = true
+    b.shifted = false
+    let d = half(src, 0) * 0.25
+    for g in 0..8u64 {
+        let q = std.bytes.load_u64_le(src, 2 + g * 8)
+        let s = std.bytes.load_u32_le(src, 66 + g * 4).to_u64()
+        let f = d * (2 * (s >> 28) + 1).to_f32()
+        fill8(mut b.sc, g, f, f)
+        let mag: [u64; 4] = [0; 4]
+        let sgn: [u64; 4] = [0; 4]
+        for l in 0..4u64 {
+            let p = q >> (l * 16)
+            let v = bloody_qwen.grids.IQ3XXS[p & 255].to_u64() | (bloody_qwen.grids.IQ3XXS[(p >> 8) & 255].to_u64() << 32)
+            mag[l] = v
+            sgn[l] = sign7(s >> (7 * l))
+        }
+        put4(mut b.mag, g, mag)
+        put4(mut b.sgn, g, sgn)
+    }
+}
+
+priv fn iq3_s(src: [u8], mut b: Block) requires src.len == 110 {
+    b.signed = true
+    b.shifted = false
+    let d = half(src, 0)
+    for g in 0..8u64 {
+        let q = std.bytes.load_u64_le(src, 2 + g * 8)
+        let qh = src[66 + g].to_u64()
+        let sb = src[106 + g / 2].to_u64()
+        let nib = if g % 2 == 0 { sb & 15 } else { sb >> 4 }
+        let f = d * (2 * nib + 1).to_f32()
+        fill8(mut b.sc, g, f, f)
+        let mag: [u64; 4] = [0; 4]
+        let sgn: [u64; 4] = [0; 4]
+        for l in 0..4u64 {
+            let p = q >> (l * 16)
+            let h = qh >> (2 * l)
+            let i0 = (p & 255) | ((h & 1) << 8)
+            let i1 = ((p >> 8) & 255) | (((h >> 1) & 1) << 8)
+            mag[l] = bloody_qwen.grids.IQ3S[i0].to_u64() | (bloody_qwen.grids.IQ3S[i1].to_u64() << 32)
+            sgn[l] = spread(src[74 + g * 4 + l].to_u64())
+        }
+        put4(mut b.mag, g, mag)
+        put4(mut b.sgn, g, sgn)
+    }
+}
+
+/// `sum(w * x)` over one decoded block and block `k` of activation row `t`.
+@inline @overflow(wrap)
+priv fn dot_block(b: Block, a: Acts, t: u64, k: u64) -> f32 {
+    let at = t * a.dim + k * 256
+    let q = a.q.view_of()[at..at + 256]
+    let s = a.s.view_of()[at / 32..at / 32 + 8]
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    if b.signed {
+        for g in 0..8u64 {
+            let m = std.simd.i8x32.load(b.sgn, g * 32)
+            let x = std.simd.i8x32.wrapping_sub(std.simd.i8x32.load(q, g * 32) ^ m, m)
+            let d = std.simd.u8x32.usdot(zero, std.simd.u8x32.load(b.mag, g * 32), x)
+            let sc = std.simd.f32x8.load_slice(b.sc, g * 8) * std.simd.f32x8.splat(s[g])
+            acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d), sc, acc)
+        }
+    } else {
+        for g in 0..8u64 {
+            let d = std.simd.u8x32.usdot(zero, std.simd.u8x32.load(b.mag, g * 32), std.simd.i8x32.load(q, g * 32))
+            let sc = std.simd.f32x8.load_slice(b.sc, g * 8) * std.simd.f32x8.splat(s[g])
+            acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d), sc, acc)
+        }
+    }
+    let r = std.simd.f32x8.reduce_add(acc)
+    if b.shifted {
+        let bs = a.b.view_of()[at / 16..at / 16 + 16]
+        let m0 = std.simd.f32x8.load_slice(b.mn, 0) * std.simd.f32x8.load_slice(bs, 0)
+        let m1 = std.simd.f32x8.load_slice(b.mn, 8) * std.simd.f32x8.load_slice(bs, 8)
+        r -= std.simd.f32x8.reduce_add(m0 + m1)
+    }
+    r
+}
+
+/// Multiplies consecutive weight rows by all activation rows: `out[r * n + t] = w[r] . a[t]`.
+///
+/// `w` starts at the first row and `out.len / n` rows are computed.
+pub fn mul_rows(ty: u32, w: [u8], a: Acts, mut out: [f32]) {
+    let n = a.n
+    let rows = out.len() / n
+    let blocks = a.dim / 256
+    let bb = block_bytes(ty)
+    let rb = bb * blocks
+    if is_float(ty) {
+        let row: Vec<f32> = Vec.filled(a.dim, 0.0)
+        for r in 0..rows {
+            row_floats(ty, w[r * rb..(r + 1) * rb], mut row.view_of_mut())
+            for t in 0..n { out[r * n + t] = bloody_qwen.nn.dot(row.view_of(), a.f.view_of()[t * a.dim..(t + 1) * a.dim]) }
+        }
+        return
+    }
+    let b = Block.new()
+    for r in 0..rows {
+        for t in 0..n { out[r * n + t] = 0.0 }
+        for k in 0..blocks {
+            let at = r * rb + k * bb
+            decode(ty, w[at..at + bb], mut b)
+            for t in 0..n { out[r * n + t] = out[r * n + t] + dot_block(b, a, t, k) }
+        }
+    }
+}
+
+/// Decodes one row to floats. Rows of the 32-weight types may be any multiple of 32 long.
+pub fn row_floats(ty: u32, src: [u8], mut out: [f32]) {
+    let n = out.len()
+    match ty {
+        0 => for i in 0..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)) },
+        1 => for i in 0..n { out[i] = half(src, i * 2) },
+        30 => for i in 0..n { out[i] = std.f32.from_bits(std.bytes.load_u16_le(src, i * 2).to_u32() << 16) },
+        20 => for i in 0..n {
+            let at = (i / 32) * 18
+            let v = src[at + 2 + i % 16]
+            let idx = (if i % 32 < 16 { v & 15 } else { v >> 4 }).to_u64()
+            let m = NL_MAG[idx].to_f32() * half(src, at)
+            out[i] = if idx < 8 { -m } else { m }
+        },
+        8 => for i in 0..n {
+            let at = (i / 32) * 34
+            out[i] = signed8(src[at + 2 + i % 32]) * half(src, at)
+        },
+        _ => {
+            let b = Block.new()
+            let bb = block_bytes(ty)
+            for k in 0..n / 256 {
+                decode(ty, src[k * bb..(k + 1) * bb], mut b)
+                for i in 0..256u64 {
+                    let m = b.mag[i].to_f32() * b.sc[i / 32 * 8 + (i % 32) / 16 * 4]
+                    let v = if b.signed && b.sgn[i] != 0 { -m } else { m }
+                    out[k * 256 + i] = if b.shifted { v - b.mn[i / 16] } else { v }
+                }
+            }
+        }
+    }
+}

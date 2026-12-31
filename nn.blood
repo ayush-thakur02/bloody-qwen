@@ -1,0 +1,219 @@
+/// Float kernels: SIMD `exp`/`sigmoid`/`silu`, RMS norm, softmax, dot products and axpy.
+namespace bloody_qwen.nn
+
+priv const ROUND_MAGIC: f32 = 12582912.0
+priv const LOG2E: f32 = 1.4426950408889634
+priv const LN2_HI: f32 = 0.693145751953125
+priv const LN2_LO: f32 = 0.0000014286068203094172
+
+/// `exp` on eight lanes, about 1e-7 relative error, inputs clamped to `[-87, 88]`.
+@inline(always) @overflow(wrap)
+pub fn exp8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.min(std.simd.f32x8.max(v, std.simd.f32x8.splat(-87.0)), std.simd.f32x8.splat(88.0))
+    let magic = std.simd.f32x8.splat(ROUND_MAGIC)
+    let shifted = std.simd.f32x8.fma(x, std.simd.f32x8.splat(LOG2E), magic)
+    let n = shifted - magic
+    let r1 = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-LN2_HI), x)
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-LN2_LO), r1)
+    let p0 = std.simd.f32x8.splat(0.0013888889)
+    let p1 = std.simd.f32x8.fma(p0, r, std.simd.f32x8.splat(0.008333334))
+    let p2 = std.simd.f32x8.fma(p1, r, std.simd.f32x8.splat(0.041666668))
+    let p3 = std.simd.f32x8.fma(p2, r, std.simd.f32x8.splat(0.16666667))
+    let p4 = std.simd.f32x8.fma(p3, r, std.simd.f32x8.splat(0.5))
+    let p5 = std.simd.f32x8.fma(p4, r, std.simd.f32x8.splat(1.0))
+    let p6 = std.simd.f32x8.fma(p5, r, std.simd.f32x8.splat(1.0))
+    p6 * pow2_from_shifted(shifted)
+}
+
+/// `2^n` where `v = ROUND_MAGIC + n`: the low mantissa bits of `v` hold `n`.
+@inline(always) @overflow(wrap)
+priv fn pow2_from_shifted(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a: [f32; 8] = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([
+        std.f32.from_bits((a[0].to_bits() + 127) << 23), std.f32.from_bits((a[1].to_bits() + 127) << 23),
+        std.f32.from_bits((a[2].to_bits() + 127) << 23), std.f32.from_bits((a[3].to_bits() + 127) << 23),
+        std.f32.from_bits((a[4].to_bits() + 127) << 23), std.f32.from_bits((a[5].to_bits() + 127) << 23),
+        std.f32.from_bits((a[6].to_bits() + 127) << 23), std.f32.from_bits((a[7].to_bits() + 127) << 23),
+    ])
+}
+
+@inline(always)
+pub fn sigmoid8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    one / (one + exp8(-v))
+}
+
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+/// `ln(1 + e^x)` without overflow.
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { std.f64.log1p(x.to_f64().exp()).to_f32() }
+}
+
+/// In place `x := sigmoid(x)`. Lengths must be a multiple of 8.
+pub fn sigmoid_into(mut x: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        std.simd.f32x8.store_slice(sigmoid8(std.simd.f32x8.load_slice(x, i)), mut x, i)
+        i += 8
+    }
+    while i < x.len() { x[i] = sigmoid(x[i]); i += 1 }
+}
+
+/// In place `x := x * sigmoid(x)`.
+pub fn silu_into(mut x: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.load_slice(x, i)
+        std.simd.f32x8.store_slice(v * sigmoid8(v), mut x, i)
+        i += 8
+    }
+    while i < x.len() { x[i] = x[i] * sigmoid(x[i]); i += 1 }
+}
+
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
+    let n = a.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = std.simd.f32x8.splat(0.0)
+    let s2 = std.simd.f32x8.splat(0.0)
+    let s3 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        i += 8
+    }
+    let acc = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+    while i < n { acc += a[i] * b[i]; i += 1 }
+    acc
+}
+
+/// `y += a * x`.
+pub fn axpy(a: f32, x: [f32], mut y: [f32]) requires x.len == y.len {
+    let n = x.len()
+    let av = std.simd.f32x8.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let r = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i))
+        std.simd.f32x8.store_slice(r, mut y, i)
+        i += 8
+    }
+    while i < n { y[i] = y[i] + a * x[i]; i += 1 }
+}
+
+/// Appends a copy of `x`.
+pub fn push_all(mut v: Vec<f32>, x: [f32]) {
+    v.reserve(x.len())
+    for i in 0..x.len() { v.push(x[i]) }
+}
+
+/// `y += scale * x * sigmoid(gate)`.
+pub fn add_gated(x: [f32], gate: [f32], scale: f32, mut y: [f32]) requires x.len == gate.len && x.len == y.len {
+    let sv = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let g = sigmoid8(std.simd.f32x8.load_slice(gate, i)) * sv
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
+        i += 8
+    }
+}
+
+/// `x *= sigmoid(gate)`.
+pub fn mul_sigmoid(mut x: [f32], gate: [f32]) requires x.len == gate.len {
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.load_slice(x, i) * sigmoid8(std.simd.f32x8.load_slice(gate, i))
+        std.simd.f32x8.store_slice(v, mut x, i)
+        i += 8
+    }
+}
+
+/// One row of the gated delta rule: `s := s * decay + k * delta`, then `out += q * s`.
+@inline
+pub fn decay_write_read(decay: f32, k: f32, q: f32, delta: [f32], mut s: [f32], mut out: [f32])
+    requires delta.len == s.len && out.len == s.len {
+    let dv = std.simd.f32x8.splat(decay)
+    let kv = std.simd.f32x8.splat(k)
+    let qv = std.simd.f32x8.splat(q)
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        let next = std.simd.f32x8.fma(kv, std.simd.f32x8.load_slice(delta, i), std.simd.f32x8.load_slice(s, i) * dv)
+        std.simd.f32x8.store_slice(next, mut s, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(qv, next, std.simd.f32x8.load_slice(out, i)), mut out, i)
+        i += 8
+    }
+}
+
+/// Depthwise convolution over four consecutive rows of `hist`, with `w[4 * channel + age]`.
+pub fn conv4(hist: [f32], w: [f32], mut out: [f32]) requires hist.len == w.len && w.len == 4 * out.len {
+    let n = out.len()
+    for i in 0..n {
+        out[i] = hist[i] * w[4 * i] + hist[n + i] * w[4 * i + 1] + hist[2 * n + i] * w[4 * i + 2] + hist[3 * n + i] * w[4 * i + 3]
+    }
+}
+
+/// `x := x / rms(x) * weight`, with the variance floor `eps`.
+pub fn rms_norm(mut x: [f32], weight: [f32], eps: f32) requires x.len == weight.len {
+    let mean = dot(x, x) / x.len().to_f32()
+    let s = std.simd.f32x8.splat(1.0 / (mean + eps).sqrt())
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.load_slice(x, i) * s * std.simd.f32x8.load_slice(weight, i)
+        std.simd.f32x8.store_slice(v, mut x, i)
+        i += 8
+    }
+}
+
+/// `x := x / sqrt(sum(x^2) + eps)`, the q/k normalization of the gated delta rule.
+pub fn l2_norm(mut x: [f32], eps: f32) {
+    let s = 1.0 / (dot(x, x) + eps).sqrt()
+    for i in 0..x.len() { x[i] = x[i] * s }
+}
+
+pub fn softmax(mut x: [f32]) {
+    let m: f32 = std.f32.NEG_INFINITY
+    for i in 0..x.len() { if x[i] > m { m = x[i] } }
+    let mv = std.simd.f32x8.splat(m)
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let e = exp8(std.simd.f32x8.load_slice(x, i) - mv)
+        std.simd.f32x8.store_slice(e, mut x, i)
+        sum += std.simd.f32x8.reduce_add(e)
+        i += 8
+    }
+    while i < x.len() { let e = (x[i] - m).exp(); x[i] = e; sum += e; i += 1 }
+    let inv = 1.0 / sum
+    for j in 0..x.len() { x[j] = x[j] * inv }
+}
+
+test "exp8 tracks the scalar exp" {
+    for k in 0..200u64 {
+        let x = (k.to_f32() - 100.0) * 0.43
+        let e = std.simd.f32x8.to_array(exp8(std.simd.f32x8.splat(x)))
+        let want = x.exp()
+        assert std.f32.max(e[0] - want, want - e[0]) <= want * 0.000001
+    }
+}
+
+test "softmax sums to one and keeps order" {
+    let v: Vec<f32> = [1.0, 2.0, 3.0, 0.5, -1.0, 9.0, 2.0, 2.0, 4.0, -7.0]
+    softmax(mut v.view_of_mut())
+    let s: f32 = 0.0
+    for x in v { s += x }
+    assert s > 0.99999 && s < 1.00001
+    assert v[5] > v[8] && v[8] > v[2]
+}
+
+test "rms_norm yields unit rms" {
+    let x: Vec<f32> = [3.0, -3.0, 3.0, -3.0, 3.0, 3.0, 3.0, 3.0]
+    let w: Vec<f32> = Vec.filled(8, 2.0)
+    rms_norm(mut x.view_of_mut(), w.view_of(), 0.000001)
+    assert x[0] > 1.999 && x[0] < 2.001 && x[1] < -1.999
+}
