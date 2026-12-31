@@ -7,11 +7,10 @@ test "every block type decodes and multiplies like ggml" {
         let file = std.sys.Fs.read("testdata/blocks.bin")?
         let act: Vec<f32> = Vec.filled(256, 0.0)
         row_floats(F32, file.view_of()[0..1024], mut act.view_of_mut())
-        let acts = Acts.of(act.view_of(), 1, 256)
-        let copies = act.clone()
-        copies.append_copy(act)
-        copies.append_copy(act)
-        let thrice = Acts.of(copies.view_of(), 3, 256)
+        let acts = Acts.of(act.view_of(), 1, 256, true)
+        // 130 different activation rows: the first is `act`, the others are rotated and scaled.
+        let many: Vec<f32> = []
+        for t in 0..130u64 { for i in 0..256u64 { many.push(act[(i + 7 * t) % 256] * (1.0 + t.to_f32() * 0.1)) } }
         let at: u64 = 1024
         let seen: u64 = 0
         while at < file.len() {
@@ -36,13 +35,18 @@ test "every block type decodes and multiplies like ggml" {
             // i8 activations: error well under 1% of |w| |x| (|x| is about 16)
             let bound = norm.sqrt() * 16.0 * 0.01
             assert d < bound && d > -bound
-            // Three activation rows take the batched path, which must agree up to summation order.
-            let triple: Vec<f32> = Vec.filled(3, 0.0)
-            mul_rows(ty, raw, thrice, mut triple.view_of_mut())
-            assert triple[0] == triple[1] && triple[1] == triple[2]
-            let gap = triple[0] - out[0]
-            let slack = norm.sqrt() * 16.0 * 0.000002
-            assert gap <= slack && gap >= -slack
+            // Every batch size must agree with one token at a time, up to rounding.
+            for n in [3u64, 7u64, 8u64, 9u64, 130u64] {
+                let all: Vec<f32> = Vec.filled(n, 0.0)
+                mul_rows(ty, raw, Acts.of(many.view_of()[0..n * 256], n, 256, true), mut all.view_of_mut())
+                for t in 0..n {
+                    let one: Vec<f32> = Vec.filled(1, 0.0)
+                    mul_rows(ty, raw, Acts.of(many.view_of()[t * 256..(t + 1) * 256], 1, 256, true), mut one.view_of_mut())
+                    let gap = all[t] - one[0]
+                    let slack = norm.sqrt() * 16.0 * 0.000004 * (1.0 + t.to_f32() * 0.1)
+                    assert gap <= slack && gap >= -slack
+                }
+            }
             seen += 1
             at += 8 + n + 1024
         }
@@ -68,10 +72,10 @@ test "a batch gives each row its own product" {
     }
     for n in [2u64, 5u64] {
         let all: Vec<f32> = Vec.filled(2 * n, 0.0)
-        mul_rows(Q8_0, w.view_of(), Acts.of(x.view_of()[0..n * 512], n, 512), mut all.view_of_mut())
+        mul_rows(Q8_0, w.view_of(), Acts.of(x.view_of()[0..n * 512], n, 512, true), mut all.view_of_mut())
         for t in 0..n {
             let one: Vec<f32> = Vec.filled(2, 0.0)
-            mul_rows(Q8_0, w.view_of(), Acts.of(x.view_of()[t * 512..(t + 1) * 512], 1, 512), mut one.view_of_mut())
+            mul_rows(Q8_0, w.view_of(), Acts.of(x.view_of()[t * 512..(t + 1) * 512], 1, 512, true), mut one.view_of_mut())
             for r in 0..2u64 {
                 let e = all[r * n + t] - one[r]
                 assert e < 2.0 && e > -2.0

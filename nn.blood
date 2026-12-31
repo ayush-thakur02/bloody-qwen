@@ -107,6 +107,9 @@ pub fn axpy(a: f32, x: [f32], mut y: [f32]) requires x.len == y.len {
     while i < n { y[i] = y[i] + a * x[i]; i += 1 }
 }
 
+/// `y := x`.
+pub fn copy(x: [f32], mut y: [f32]) requires x.len == y.len { for i in 0..x.len() { y[i] = x[i] } }
+
 /// Appends a copy of `x`.
 pub fn push_all(mut v: Vec<f32>, x: [f32]) {
     v.reserve(x.len())

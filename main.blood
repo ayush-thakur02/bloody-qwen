@@ -38,7 +38,7 @@ pub enum Command {
         count: u64,
         @cli.Command(value_name: "IDS", default: "", help: "Feed these ids after the prompt instead of the best ones")
         follow: str,
-        @cli.Command(default: "256", help: "Prompt tokens per batch, at most 256")
+        @cli.Command(default: "512", help: "Prompt tokens per batch, at most 512")
         batch: u64,
     },
     /// Print the token ids of standard input, one line of ids per call.
