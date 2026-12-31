@@ -12,8 +12,16 @@ pub enum Command {
         tokens: str,
         @cli.Command(short: "n", default: "1", help: "Tokens to generate")
         count: u64,
+        @cli.Command(value_name: "IDS", default: "", help: "Feed these ids after the prompt instead of the best ones")
+        follow: str,
         @cli.Command(default: "64", help: "Prompt tokens per batch")
         batch: u64,
+    },
+    /// Print the token ids of standard input, one line of ids per call.
+    @cli.Command(help: "Print the token ids of standard input")
+    Tokenize {
+        @cli.Command(value_name: "GGUF", help: "First model file")
+        model: str,
     },
 }
 
@@ -55,9 +63,15 @@ priv fn top10(logits: Vec<f32>) -> Vec<(u64, f32)> {
     out
 }
 
-priv fn run_eval(path: str, tokens: str, count: u64, batch: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+priv fn parse_ids(list: str) -> Vec<u32> {
     let ids: Vec<u32> = []
-    for part in tokens.split(",") { ids.push((std.num.parse_u64(part) ?? 0).to_u32()) }
+    for part in list.split(",") { ids.push((std.num.parse_u64(part) catch { _ => continue }).to_u32()) }
+    ids
+}
+
+priv fn run_eval(path: str, tokens: str, follow: str, count: u64, batch: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+    let ids = parse_ids(tokens)
+    let forced = parse_ids(follow)
     let (files, m) = load(path)?
     defer bloody_qwen.model.Files.close(move files)
     let st = bloody_qwen.engine.State.new(m)
@@ -69,10 +83,24 @@ priv fn run_eval(path: str, tokens: str, count: u64, batch: u64) needs { std.sys
         let line = ""
         for p in top { line = "$line${p.0}:${p.1} " }
         std.sys.Stdio.write_out("${line.trim()}\n")?
-        if i + 1 < count { logits = bloody_qwen.engine.eval(files, m, mut st, [top[0].0.to_u32()], true) }
+        if i + 1 < count { logits = bloody_qwen.engine.eval(files, m, mut st, [if i < forced.len() { forced[i] } else { top[0].0.to_u32() }], true) }
     }
     let t2 = std.perf.now_ns()
     std.sys.Stdio.eprintln("prompt ${(t1 - t0) / 1000000} ms, decode ${(t2 - t1) / 1000000} ms")
+}
+
+priv const MAX_INPUT: u64 = 16777216
+
+priv fn run_tokenize(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bloody_qwen.model.LoadError } {
+    let files = bloody_qwen.model.Files.open(bloody_qwen.model.split_paths(path))?
+    defer bloody_qwen.model.Files.close(move files)
+    let t = bloody_qwen.tokenizer.Tokenizer.load(files.data(0))?
+    let ids: Vec<u32> = []
+    let input = std.sys.Stdio.read_all_bytes(MAX_INPUT)?
+    t.encode_with_special(input, mut ids)
+    let line = ""
+    for id in ids { line = "$line$id " }
+    std.sys.Stdio.write_out("${line.trim()}\n")?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -80,7 +108,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
             match cmd {
-                .Eval { model: path, tokens, count, batch } => run_eval(path, tokens, count, batch)?,
+                .Eval { model: path, tokens, follow, count, batch } => run_eval(path, tokens, follow, count, batch)?,
+                .Tokenize { model: path } => run_tokenize(path)?,
             }
             0
         } catch {

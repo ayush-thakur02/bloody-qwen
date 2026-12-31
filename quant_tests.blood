@@ -8,6 +8,9 @@ test "every block type decodes and multiplies like ggml" {
         let act: Vec<f32> = Vec.filled(256, 0.0)
         row_floats(F32, file.view_of()[0..1024], mut act.view_of_mut())
         let acts = Acts.of(act.view_of(), 1, 256)
+        let both = act.clone()
+        both.append_copy(act)
+        let twice = Acts.of(both.view_of(), 2, 256)
         let at: u64 = 1024
         let seen: u64 = 0
         while at < file.len() {
@@ -32,6 +35,13 @@ test "every block type decodes and multiplies like ggml" {
             // i8 activations: error well under 1% of |w| |x| (|x| is about 16)
             let bound = norm.sqrt() * 16.0 * 0.01
             assert d < bound && d > -bound
+            // Two activation rows take the batched path, which must agree up to summation order.
+            let pair: Vec<f32> = Vec.filled(2, 0.0)
+            mul_rows(ty, raw, twice, mut pair.view_of_mut())
+            assert pair[0] == pair[1]
+            let gap = pair[0] - out[0]
+            let slack = norm.sqrt() * 16.0 * 0.000002
+            assert gap <= slack && gap >= -slack
             seen += 1
             at += 8 + n + 1024
         }

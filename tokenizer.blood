@@ -1,0 +1,253 @@
+/// Byte-level BPE as Qwen uses it: split text into words, then merge bytes by rank.
+///
+/// The file lists merges in the order of the ids they produce, and no two produce the same token.
+/// So ids compare like merge ranks, and only the length of a token's left half has to be kept.
+namespace bloody_qwen.tokenizer
+
+pub const IM_START: u32 = 248045
+pub const IM_END: u32 = 248046
+pub const END_OF_TEXT: u32 = 248044
+
+pub struct Tokenizer {
+    /// Bytes of every token, back to back; token `i` ends at `ends[i]`.
+    blob: Vec<u8>
+    ends: Vec<u64>
+    ids: Map<Vec<u8>, u32>
+    /// Byte length of the left half of each merged token, 0 for tokens no merge produces.
+    left: Vec<u32>
+    /// Control tokens such as `<|im_start|>`, matched as whole strings.
+    special: Vec<(Vec<u8>, u32)>
+}
+
+/// One UTF-8 scalar at `i` and its length. A malformed byte counts as one unclassified scalar.
+priv fn scalar_at(s: [u8], i: u64) -> (u32, u64) {
+    let b = s[i].to_u32()
+    let n: u64 = if b < 0x80 { return (b, 1) } else if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { return (0, 1) }
+    if i + n > s.len() { return (0, 1) }
+    let c = b & (0x7fu32 >> n.to_u32())
+    for k in 1..n {
+        let x = s[i + k].to_u32()
+        if x & 0xc0 != 0x80 { return (0, 1) }
+        c = c << 6 | (x & 0x3f)
+    }
+    (c, n)
+}
+
+/// Undoes GPT-2's printable spelling of raw bytes.
+priv fn raw_byte(c: u32) -> u8 {
+    if c < 256 { return c.to_u8() }
+    // 256.. number the 68 unprintable bytes: 0..=32, 127..=160 and 173.
+    let k = c - 256
+    (if k <= 32 { k } else if k <= 66 { k - 33 + 127 } else { 173 }).to_u8()
+}
+
+pub fn Tokenizer.load(d: [u8]) -> Tokenizer fails { bloody_qwen.model.LoadError } {
+    let toks = strings(d, "tokenizer.ggml.tokens")?
+    let kinds = array(d, "tokenizer.ggml.token_type")?
+    let merges = strings(d, "tokenizer.ggml.merges")?
+    let n = toks.len()
+    if kinds.1 != n { fail .BadShape { name: "tokenizer.ggml" } }
+    let t = Tokenizer { blob: [], ends: Vec.with_capacity(n), ids: Map.with_capacity(n), left: Vec.filled(n, 0), special: [] }
+    for id in 0..n {
+        let text = d[toks[id].0..toks[id].1]
+        // Type 1 is an ordinary token, spelled in the printable alphabet; all others are literal.
+        let plain = d[kinds.0 + 4 * id] == 1
+        let bytes: Vec<u8> = []
+        let i: u64 = 0
+        while i < text.len() {
+            let (c, k) = scalar_at(text, i)
+            if plain { bytes.push(raw_byte(c)) } else { for j in 0..k { bytes.push(text[i + j]) } }
+            i += k
+        }
+        t.blob.push_bytes(bytes.view_of())
+        t.ends.push(t.blob.len())
+        if plain { t.ids.insert(move bytes, id.to_u32()) } else { t.special.push((move bytes, id.to_u32())) }
+    }
+    let last: u32 = 0
+    for m in merges {
+        let text = d[m.0..m.1]
+        let joined: Vec<u8> = []
+        let split: u32 = 0
+        let i: u64 = 0
+        while i < text.len() {
+            let (c, k) = scalar_at(text, i)
+            if c == 0x20 { split = joined.len().to_u32() } else { joined.push(raw_byte(c)) }
+            i += k
+        }
+        let .Some(at) = t.ids.index_of_slice_opt(joined.view_of()) else { fail .BadShape { name: "tokenizer.ggml.merges" } }
+        let id = t.ids.values_view()[at]
+        // Ids stand in for ranks below, so a file that breaks the ordering must not load.
+        if id < last { fail .BadShape { name: "tokenizer.ggml.merges" } }
+        last = id
+        t.left[id.to_u64()] = split
+    }
+    t
+}
+
+priv fn array(d: [u8], key: str) -> (u64, u64) fails { bloody_qwen.model.LoadError } {
+    let .Some(a) = gguf.get_array_info(d, key) else { fail .MissingKey { key: key.clone() } }
+    (a.data_offset, a.count)
+}
+
+/// Byte ranges of a string array's elements.
+priv fn strings(d: [u8], key: str) -> Vec<(u64, u64)> fails { bloody_qwen.model.LoadError } {
+    let (at, count) = array(d, key)?
+    let out: Vec<(u64, u64)> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(r) = gguf.read_str_span(d, at, gguf.MAX_STR_LEN) else { fail .MissingKey { key: key.clone() } }
+        out.push((r.span.offset, r.span.offset + r.span.len))
+        at = r.next
+    }
+    out
+}
+
+/// The bytes token `id` stands for; empty for an unknown id.
+pub fn Tokenizer.bytes_of(t: Tokenizer, id: u32) -> [u8] {
+    let i = id.to_u64()
+    if i >= t.ends.len() { return t.blob.view_of()[0..0] }
+    let from = if i == 0 { 0 } else { t.ends[i - 1] }
+    t.blob.view_of()[from..t.ends[i]]
+}
+
+priv const L: u32 = 1
+priv const M: u32 = 2
+priv const N: u32 = 3
+priv const SPACE: u32 = 4
+
+priv fn is_word(c: u32) -> bool { c == L || c == M }
+
+/// Length of a contraction suffix such as `'ll` at `i`, or 0.
+priv fn contraction(s: [u8], i: u64) -> u64 {
+    if s[i] != 0x27 || i + 1 >= s.len() { return 0 }
+    let a = s[i + 1] | 0x20
+    if a == 0x73 || a == 0x74 || a == 0x6d || a == 0x64 { return 2 }
+    // U+017F (long s) folds to `s` under the pattern's case-insensitive match.
+    if s[i + 1] == 0xc5 && i + 2 < s.len() && s[i + 2] == 0xbf { return 3 }
+    if i + 2 >= s.len() { return 0 }
+    let b = s[i + 2] | 0x20
+    if (a == 0x72 && b == 0x65) || (a == 0x76 && b == 0x65) || (a == 0x6c && b == 0x6c) { 3 } else { 0 }
+}
+
+/// End of the word starting at `i`: the first alternative of Qwen's split pattern that matches.
+///
+/// `'s|'t|'re|'ve|'m|'ll|'d | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} |
+///  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+`
+pub fn word_end(s: [u8], i: u64) -> u64 requires i < s.len {
+    let short = contraction(s, i)
+    if short > 0 { return i + short }
+    let (c, n) = scalar_at(s, i)
+    let k = bloody_qwen.unicode.class_of(c)
+    let next = i + n
+    let nk: u32 = if next < s.len() { bloody_qwen.unicode.class_of(scalar_at(s, next).0) } else { 99 }
+    let newline = c == 10 || c == 13
+    if is_word(k) || (!newline && k != N && is_word(nk)) { return run(s, next, { x, _c => is_word(x) }) }
+    if k == N { return next }
+    if k == 0 || (c == 0x20 && nk == 0) {
+        return run(s, run(s, next, { x, _c => x == 0 }), { _x, ch => ch == 10 || ch == 13 })
+    }
+    // Whitespace: through its last newline if it has one, else all but the space before a word.
+    let end = i
+    let last_line = i
+    let last = i
+    while end < s.len() {
+        let (ch, m) = scalar_at(s, end)
+        if bloody_qwen.unicode.class_of(ch) != SPACE { break }
+        last = end
+        end += m
+        if ch == 10 || ch == 13 { last_line = end }
+    }
+    if last_line > i { last_line } else if end == s.len() || last == i { end } else { last }
+}
+
+/// First position from `from` on whose class and scalar fail `keep`.
+priv fn run(s: [u8], from: u64, keep: |u32, u32| -> bool) -> u64 {
+    let i = from
+    while i < s.len() {
+        let (c, n) = scalar_at(s, i)
+        if !keep(bloody_qwen.unicode.class_of(c), c) { break }
+        i += n
+    }
+    i
+}
+
+priv const NO_MERGE: u32 = 0xffffffff
+
+/// Token of `w[a..c]` if a merge joins exactly `w[a..b]` and `w[b..c]`.
+priv fn Tokenizer.merge(t: Tokenizer, w: [u8], a: u64, b: u64, c: u64) -> u32 {
+    let .Some(at) = t.ids.index_of_slice_opt(w[a..c]) else { return NO_MERGE }
+    let id = t.ids.values_view()[at]
+    if t.left[id.to_u64()].to_u64() == b - a { id } else { NO_MERGE }
+}
+
+priv fn Tokenizer.bpe(t: Tokenizer, w: [u8], mut out: Vec<u32>) {
+    // `cut` holds part boundaries, `rank[i]` the merge of parts `i` and `i + 1`.
+    let cut: Vec<u64> = []
+    for i in 0..=w.len() { cut.push(i) }
+    let rank: Vec<u32> = []
+    for i in 1..w.len() { rank.push(t.merge(w, i - 1, i, i + 1)) }
+    while rank.len() > 0 {
+        let best: u64 = 0
+        for i in 1..rank.len() { if rank[i] < rank[best] { best = i } }
+        if rank[best] == NO_MERGE { break }
+        let _ = try cut.remove(best + 1)
+        let _ = try rank.remove(best)
+        if best < rank.len() { rank[best] = t.merge(w, cut[best], cut[best + 1], cut[best + 2]) }
+        if best > 0 { rank[best - 1] = t.merge(w, cut[best - 1], cut[best], cut[best + 1]) }
+    }
+    for i in 1..cut.len() {
+        if t.ids.index_of_slice_opt(w[cut[i - 1]..cut[i]]) is .Some(at) { out.push(t.ids.values_view()[at]) }
+    }
+}
+
+/// Appends the tokens of `s`, treating control-token spellings as ordinary text.
+pub fn Tokenizer.encode_text(t: Tokenizer, s: [u8], mut out: Vec<u32>) {
+    let i: u64 = 0
+    while i < s.len() {
+        let end = word_end(s, i)
+        t.bpe(s[i..end], mut out)
+        i = end
+    }
+}
+
+/// Appends the tokens of `s`, turning control-token spellings into control tokens.
+pub fn Tokenizer.encode_with_special(t: Tokenizer, s: [u8], mut out: Vec<u32>) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let hit: Option<(u64, u32)> = .None
+        for sp in t.special {
+            let n = sp.0.len()
+            if s[i] == sp.0[0] && i + n <= s.len() && s[i..i + n].eq(sp.0.view_of()) { hit = .Some((n, sp.1)); break }
+        }
+        if hit is .Some(h) {
+            t.encode_text(s[from..i], mut out)
+            out.push(h.1)
+            i += h.0
+            from = i
+        } else { i += 1 }
+    }
+    t.encode_text(s[from..s.len()], mut out)
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let end = word_end(s, i)
+        out.push(s[i..end].clone())
+        i = end
+    }
+    out
+}
+
+test "splits like the Qwen pattern" {
+    assert words("I'LL we've don't") == ["I", "'LL", " we", "'ve", " don", "'t"]
+    assert words("a  b\n\n  c   ") == ["a", " ", " b", "\n\n", " ", " c", "   "]
+    assert words("x=12;\n\ny") == ["x", "=", "1", "2", ";\n\n", "y"]
+    assert words(" \t\n x") == [" \t\n", " x"]
+}
+
+test "raw bytes of the printable alphabet" {
+    assert raw_byte(0x41) == 0x41 && raw_byte(256) == 0 && raw_byte(0x120) == 0x20
+    assert raw_byte(256 + 33) == 127 && raw_byte(256 + 66) == 160 && raw_byte(256 + 67) == 173
+}

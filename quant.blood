@@ -72,51 +72,111 @@ pub fn Acts.of(x: [f32], n: u64, dim: u64) -> Acts requires dim % 256 == 0 && x.
     let q: Vec<u8> = Vec.filled(n * dim, 0)
     let s: Vec<f32> = Vec.filled(n * dim / 32, 0.0)
     let b: Vec<f32> = Vec.filled(n * dim / 16, 0.0)
-    let magic: f32 = 12582912.0
+    // Adding this rounds to an integer that sits in the low mantissa bits.
+    let magic = std.simd.f32x8.splat(12582912.0)
     for g in 0..n * dim / 32 {
         let src = x[g * 32..g * 32 + 32]
-        let m: f32 = 0.0
-        for v in src { let a = if v < 0.0 { -v } else { v }; if a > m { m = a } }
+        let top = std.simd.f32x8.splat(0.0)
+        for j in 0..4u64 { top = std.simd.f32x8.max(top, std.simd.f32x8.abs(std.simd.f32x8.load_slice(src, j * 8))) }
+        let m = std.simd.f32x8.reduce_max(top)
         if m > 0.0 {
             let scale = m / 127.0
-            let inv = 127.0 / m
+            let inv = std.simd.f32x8.splat(127.0 / m)
             s[g] = scale
             let dst = q.items.slice_mut(g * 32, g * 32 + 32)
             for h in 0..2u64 {
-                let sum: u32 = 0
-                for i in 0..16u64 {
-                    let bits = (src[h * 16 + i] * inv + magic).to_bits()
-                    dst[h * 16 + i] = (bits & 255).to_u8()
-                    sum += bits - 0x4B40_0000
+                let r0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(src, h * 16), inv, magic)
+                let r1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(src, h * 16 + 8), inv, magic)
+                let a0: [f32; 8] = std.simd.f32x8.to_array(r0)
+                let a1: [f32; 8] = std.simd.f32x8.to_array(r1)
+                for i in 0..8u64 {
+                    dst[h * 16 + i] = (a0[i].to_bits() & 255).to_u8()
+                    dst[h * 16 + 8 + i] = (a1[i].to_bits() & 255).to_u8()
                 }
-                b[g * 2 + h] = scale * i32_of_bits(sum).to_f32()
+                b[g * 2 + h] = scale * std.simd.f32x8.reduce_add((r0 - magic) + (r1 - magic))
             }
         }
     }
     Acts { n, dim, q, s, b, f: x.to_vec() }
 }
 
-@inline @overflow(wrap)
-priv fn i32_of_bits(x: u32) -> i32 {
-    if x < 0x8000_0000 { x.to_i32() } else { -((0 - x).to_i32()) }
-}
-
 @inline
 priv fn half(src: [u8], at: u64) -> f32 { std.f16.from_bits(std.bytes.load_u16_le(src, at)).to_f32() }
 
-/// Expands bit `i` of `bits` to byte `i` as `0x00` or `0xFF`.
-@inline(always) @overflow(wrap)
-pub fn spread(bits: u64) -> u64 {
-    let one = (bits * 0x0101_0101_0101_0101) & 0x8040_2010_0804_0201
-    (((one + 0x7f7f_7f7f_7f7f_7f7f) >> 7) & 0x0101_0101_0101_0101) * 255
-}
+/// `SPREAD[v]`: bit `i` of `v` widened to byte `i` as `0x00` or `0xFF`.
+priv const SPREAD: [u64; 256] = [
+    0x0000000000000000, 0x00000000000000ff, 0x000000000000ff00, 0x000000000000ffff,
+    0x0000000000ff0000, 0x0000000000ff00ff, 0x0000000000ffff00, 0x0000000000ffffff,
+    0x00000000ff000000, 0x00000000ff0000ff, 0x00000000ff00ff00, 0x00000000ff00ffff,
+    0x00000000ffff0000, 0x00000000ffff00ff, 0x00000000ffffff00, 0x00000000ffffffff,
+    0x000000ff00000000, 0x000000ff000000ff, 0x000000ff0000ff00, 0x000000ff0000ffff,
+    0x000000ff00ff0000, 0x000000ff00ff00ff, 0x000000ff00ffff00, 0x000000ff00ffffff,
+    0x000000ffff000000, 0x000000ffff0000ff, 0x000000ffff00ff00, 0x000000ffff00ffff,
+    0x000000ffffff0000, 0x000000ffffff00ff, 0x000000ffffffff00, 0x000000ffffffffff,
+    0x0000ff0000000000, 0x0000ff00000000ff, 0x0000ff000000ff00, 0x0000ff000000ffff,
+    0x0000ff0000ff0000, 0x0000ff0000ff00ff, 0x0000ff0000ffff00, 0x0000ff0000ffffff,
+    0x0000ff00ff000000, 0x0000ff00ff0000ff, 0x0000ff00ff00ff00, 0x0000ff00ff00ffff,
+    0x0000ff00ffff0000, 0x0000ff00ffff00ff, 0x0000ff00ffffff00, 0x0000ff00ffffffff,
+    0x0000ffff00000000, 0x0000ffff000000ff, 0x0000ffff0000ff00, 0x0000ffff0000ffff,
+    0x0000ffff00ff0000, 0x0000ffff00ff00ff, 0x0000ffff00ffff00, 0x0000ffff00ffffff,
+    0x0000ffffff000000, 0x0000ffffff0000ff, 0x0000ffffff00ff00, 0x0000ffffff00ffff,
+    0x0000ffffffff0000, 0x0000ffffffff00ff, 0x0000ffffffffff00, 0x0000ffffffffffff,
+    0x00ff000000000000, 0x00ff0000000000ff, 0x00ff00000000ff00, 0x00ff00000000ffff,
+    0x00ff000000ff0000, 0x00ff000000ff00ff, 0x00ff000000ffff00, 0x00ff000000ffffff,
+    0x00ff0000ff000000, 0x00ff0000ff0000ff, 0x00ff0000ff00ff00, 0x00ff0000ff00ffff,
+    0x00ff0000ffff0000, 0x00ff0000ffff00ff, 0x00ff0000ffffff00, 0x00ff0000ffffffff,
+    0x00ff00ff00000000, 0x00ff00ff000000ff, 0x00ff00ff0000ff00, 0x00ff00ff0000ffff,
+    0x00ff00ff00ff0000, 0x00ff00ff00ff00ff, 0x00ff00ff00ffff00, 0x00ff00ff00ffffff,
+    0x00ff00ffff000000, 0x00ff00ffff0000ff, 0x00ff00ffff00ff00, 0x00ff00ffff00ffff,
+    0x00ff00ffffff0000, 0x00ff00ffffff00ff, 0x00ff00ffffffff00, 0x00ff00ffffffffff,
+    0x00ffff0000000000, 0x00ffff00000000ff, 0x00ffff000000ff00, 0x00ffff000000ffff,
+    0x00ffff0000ff0000, 0x00ffff0000ff00ff, 0x00ffff0000ffff00, 0x00ffff0000ffffff,
+    0x00ffff00ff000000, 0x00ffff00ff0000ff, 0x00ffff00ff00ff00, 0x00ffff00ff00ffff,
+    0x00ffff00ffff0000, 0x00ffff00ffff00ff, 0x00ffff00ffffff00, 0x00ffff00ffffffff,
+    0x00ffffff00000000, 0x00ffffff000000ff, 0x00ffffff0000ff00, 0x00ffffff0000ffff,
+    0x00ffffff00ff0000, 0x00ffffff00ff00ff, 0x00ffffff00ffff00, 0x00ffffff00ffffff,
+    0x00ffffffff000000, 0x00ffffffff0000ff, 0x00ffffffff00ff00, 0x00ffffffff00ffff,
+    0x00ffffffffff0000, 0x00ffffffffff00ff, 0x00ffffffffffff00, 0x00ffffffffffffff,
+    0xff00000000000000, 0xff000000000000ff, 0xff0000000000ff00, 0xff0000000000ffff,
+    0xff00000000ff0000, 0xff00000000ff00ff, 0xff00000000ffff00, 0xff00000000ffffff,
+    0xff000000ff000000, 0xff000000ff0000ff, 0xff000000ff00ff00, 0xff000000ff00ffff,
+    0xff000000ffff0000, 0xff000000ffff00ff, 0xff000000ffffff00, 0xff000000ffffffff,
+    0xff0000ff00000000, 0xff0000ff000000ff, 0xff0000ff0000ff00, 0xff0000ff0000ffff,
+    0xff0000ff00ff0000, 0xff0000ff00ff00ff, 0xff0000ff00ffff00, 0xff0000ff00ffffff,
+    0xff0000ffff000000, 0xff0000ffff0000ff, 0xff0000ffff00ff00, 0xff0000ffff00ffff,
+    0xff0000ffffff0000, 0xff0000ffffff00ff, 0xff0000ffffffff00, 0xff0000ffffffffff,
+    0xff00ff0000000000, 0xff00ff00000000ff, 0xff00ff000000ff00, 0xff00ff000000ffff,
+    0xff00ff0000ff0000, 0xff00ff0000ff00ff, 0xff00ff0000ffff00, 0xff00ff0000ffffff,
+    0xff00ff00ff000000, 0xff00ff00ff0000ff, 0xff00ff00ff00ff00, 0xff00ff00ff00ffff,
+    0xff00ff00ffff0000, 0xff00ff00ffff00ff, 0xff00ff00ffffff00, 0xff00ff00ffffffff,
+    0xff00ffff00000000, 0xff00ffff000000ff, 0xff00ffff0000ff00, 0xff00ffff0000ffff,
+    0xff00ffff00ff0000, 0xff00ffff00ff00ff, 0xff00ffff00ffff00, 0xff00ffff00ffffff,
+    0xff00ffffff000000, 0xff00ffffff0000ff, 0xff00ffffff00ff00, 0xff00ffffff00ffff,
+    0xff00ffffffff0000, 0xff00ffffffff00ff, 0xff00ffffffffff00, 0xff00ffffffffffff,
+    0xffff000000000000, 0xffff0000000000ff, 0xffff00000000ff00, 0xffff00000000ffff,
+    0xffff000000ff0000, 0xffff000000ff00ff, 0xffff000000ffff00, 0xffff000000ffffff,
+    0xffff0000ff000000, 0xffff0000ff0000ff, 0xffff0000ff00ff00, 0xffff0000ff00ffff,
+    0xffff0000ffff0000, 0xffff0000ffff00ff, 0xffff0000ffffff00, 0xffff0000ffffffff,
+    0xffff00ff00000000, 0xffff00ff000000ff, 0xffff00ff0000ff00, 0xffff00ff0000ffff,
+    0xffff00ff00ff0000, 0xffff00ff00ff00ff, 0xffff00ff00ffff00, 0xffff00ff00ffffff,
+    0xffff00ffff000000, 0xffff00ffff0000ff, 0xffff00ffff00ff00, 0xffff00ffff00ffff,
+    0xffff00ffffff0000, 0xffff00ffffff00ff, 0xffff00ffffffff00, 0xffff00ffffffffff,
+    0xffffff0000000000, 0xffffff00000000ff, 0xffffff000000ff00, 0xffffff000000ffff,
+    0xffffff0000ff0000, 0xffffff0000ff00ff, 0xffffff0000ffff00, 0xffffff0000ffffff,
+    0xffffff00ff000000, 0xffffff00ff0000ff, 0xffffff00ff00ff00, 0xffffff00ff00ffff,
+    0xffffff00ffff0000, 0xffffff00ffff00ff, 0xffffff00ffffff00, 0xffffff00ffffffff,
+    0xffffffff00000000, 0xffffffff000000ff, 0xffffffff0000ff00, 0xffffffff0000ffff,
+    0xffffffff00ff0000, 0xffffffff00ff00ff, 0xffffffff00ffff00, 0xffffffff00ffffff,
+    0xffffffffff000000, 0xffffffffff0000ff, 0xffffffffff00ff00, 0xffffffffff00ffff,
+    0xffffffffffff0000, 0xffffffffffff00ff, 0xffffffffffffff00, 0xffffffffffffffff,
+]
+
+@inline(always)
+pub fn spread(bits: u64) -> u64 { SPREAD[bits & 255] }
 
 /// Seven explicit sign bits plus an even-parity eighth.
 @inline(always)
-priv fn sign7(bits: u64) -> u64 {
-    let v = bits & 127
-    spread(v | ((v.popcount() & 1) << 7))
-}
+priv fn sign7(bits: u64) -> u64 { SIGN7[bits & 127] }
 
 @inline(always)
 priv fn put4(mut dst: [u8; 256], g: u64, x: [u64; 4]) {
@@ -396,15 +456,320 @@ priv fn dot_block(b: Block, a: Acts, t: u64, k: u64) -> f32 {
     r
 }
 
+/// `SIGN7[v]`: the seven bits of `v` and their even-parity eighth, each widened to `0x00`/`0xFF`.
+priv const SIGN7: [u64; 128] = [
+    0x0000000000000000, 0xff000000000000ff, 0xff0000000000ff00, 0x000000000000ffff,
+    0xff00000000ff0000, 0x0000000000ff00ff, 0x0000000000ffff00, 0xff00000000ffffff,
+    0xff000000ff000000, 0x00000000ff0000ff, 0x00000000ff00ff00, 0xff000000ff00ffff,
+    0x00000000ffff0000, 0xff000000ffff00ff, 0xff000000ffffff00, 0x00000000ffffffff,
+    0xff0000ff00000000, 0x000000ff000000ff, 0x000000ff0000ff00, 0xff0000ff0000ffff,
+    0x000000ff00ff0000, 0xff0000ff00ff00ff, 0xff0000ff00ffff00, 0x000000ff00ffffff,
+    0x000000ffff000000, 0xff0000ffff0000ff, 0xff0000ffff00ff00, 0x000000ffff00ffff,
+    0xff0000ffffff0000, 0x000000ffffff00ff, 0x000000ffffffff00, 0xff0000ffffffffff,
+    0xff00ff0000000000, 0x0000ff00000000ff, 0x0000ff000000ff00, 0xff00ff000000ffff,
+    0x0000ff0000ff0000, 0xff00ff0000ff00ff, 0xff00ff0000ffff00, 0x0000ff0000ffffff,
+    0x0000ff00ff000000, 0xff00ff00ff0000ff, 0xff00ff00ff00ff00, 0x0000ff00ff00ffff,
+    0xff00ff00ffff0000, 0x0000ff00ffff00ff, 0x0000ff00ffffff00, 0xff00ff00ffffffff,
+    0x0000ffff00000000, 0xff00ffff000000ff, 0xff00ffff0000ff00, 0x0000ffff0000ffff,
+    0xff00ffff00ff0000, 0x0000ffff00ff00ff, 0x0000ffff00ffff00, 0xff00ffff00ffffff,
+    0xff00ffffff000000, 0x0000ffffff0000ff, 0x0000ffffff00ff00, 0xff00ffffff00ffff,
+    0x0000ffffffff0000, 0xff00ffffffff00ff, 0xff00ffffffffff00, 0x0000ffffffffffff,
+    0xffff000000000000, 0x00ff0000000000ff, 0x00ff00000000ff00, 0xffff00000000ffff,
+    0x00ff000000ff0000, 0xffff000000ff00ff, 0xffff000000ffff00, 0x00ff000000ffffff,
+    0x00ff0000ff000000, 0xffff0000ff0000ff, 0xffff0000ff00ff00, 0x00ff0000ff00ffff,
+    0xffff0000ffff0000, 0x00ff0000ffff00ff, 0x00ff0000ffffff00, 0xffff0000ffffffff,
+    0x00ff00ff00000000, 0xffff00ff000000ff, 0xffff00ff0000ff00, 0x00ff00ff0000ffff,
+    0xffff00ff00ff0000, 0x00ff00ff00ff00ff, 0x00ff00ff00ffff00, 0xffff00ff00ffffff,
+    0xffff00ffff000000, 0x00ff00ffff0000ff, 0x00ff00ffff00ff00, 0xffff00ffff00ffff,
+    0x00ff00ffffff0000, 0xffff00ffffff00ff, 0xffff00ffffffff00, 0x00ff00ffffffffff,
+    0x00ffff0000000000, 0xffffff00000000ff, 0xffffff000000ff00, 0x00ffff000000ffff,
+    0xffffff0000ff0000, 0x00ffff0000ff00ff, 0x00ffff0000ffff00, 0xffffff0000ffffff,
+    0xffffff00ff000000, 0x00ffff00ff0000ff, 0x00ffff00ff00ff00, 0xffffff00ff00ffff,
+    0x00ffff00ffff0000, 0xffffff00ffff00ff, 0xffffff00ffffff00, 0x00ffff00ffffffff,
+    0xffffffff00000000, 0x00ffffff000000ff, 0x00ffffff0000ff00, 0xffffffff0000ffff,
+    0x00ffffff00ff0000, 0xffffffff00ff00ff, 0xffffffff00ffff00, 0x00ffffff00ffffff,
+    0x00ffffffff000000, 0xffffffffff0000ff, 0xffffffffff00ff00, 0x00ffffffff00ffff,
+    0xffffffffffff0000, 0x00ffffffffff00ff, 0x00ffffffffffff00, 0xffffffffffffffff,
+]
+
+@inline(always)
+priv fn bytes4(x: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.simd.u64x4.store(std.simd.u64x4.from_array(x), mut out, 0)
+    out
+}
+
+/// The four 8-byte codebook entries and sign masks of 32 weights.
+@derive(Copy)
+priv struct Group {
+    mag: [u64; 4]
+    sgn: [u64; 4]
+    lo: f32
+    hi: f32
+}
+
+@inline(always)
+priv fn group(ty: u32, src: [u8], d: f32, g: u64) -> Group {
+    match ty {
+        16 => {
+            let w = std.bytes.load_u64_le(src, 2 + g * 8)
+            let f = d * (2 * (w >> 60) + 1).to_f32()
+            Group {
+                mag: [
+                    bloody_qwen.grids.IQ2XXS[w & 255], bloody_qwen.grids.IQ2XXS[(w >> 8) & 255],
+                    bloody_qwen.grids.IQ2XXS[(w >> 16) & 255], bloody_qwen.grids.IQ2XXS[(w >> 24) & 255],
+                ],
+                sgn: [SIGN7[(w >> 32) & 127], SIGN7[(w >> 39) & 127], SIGN7[(w >> 46) & 127], SIGN7[(w >> 53) & 127]],
+                lo: f, hi: f,
+            }
+        }
+        17 => {
+            let w = std.bytes.load_u64_le(src, 2 + g * 8)
+            let sc = src[66 + g].to_u64()
+            Group {
+                mag: [
+                    bloody_qwen.grids.IQ2XS[w & 511], bloody_qwen.grids.IQ2XS[(w >> 16) & 511],
+                    bloody_qwen.grids.IQ2XS[(w >> 32) & 511], bloody_qwen.grids.IQ2XS[(w >> 48) & 511],
+                ],
+                sgn: [SIGN7[(w >> 9) & 127], SIGN7[(w >> 25) & 127], SIGN7[(w >> 41) & 127], SIGN7[(w >> 57) & 127]],
+                lo: d * (2 * (sc & 15) + 1).to_f32(), hi: d * (2 * (sc >> 4) + 1).to_f32(),
+            }
+        }
+        18 => {
+            let q = std.bytes.load_u64_le(src, 2 + g * 8)
+            let s = std.bytes.load_u32_le(src, 66 + g * 4).to_u64()
+            let f = d * (2 * (s >> 28) + 1).to_f32()
+            Group {
+                mag: [iq3_pair(q), iq3_pair(q >> 16), iq3_pair(q >> 32), iq3_pair(q >> 48)],
+                sgn: [SIGN7[s & 127], SIGN7[(s >> 7) & 127], SIGN7[(s >> 14) & 127], SIGN7[(s >> 21) & 127]],
+                lo: f, hi: f,
+            }
+        }
+        21 => {
+            let q = std.bytes.load_u64_le(src, 2 + g * 8)
+            let h = src[66 + g].to_u64()
+            let sb = src[106 + g / 2].to_u64()
+            let f = d * (2 * (if g % 2 == 0 { sb & 15 } else { sb >> 4 }) + 1).to_f32()
+            let s = std.bytes.load_u32_le(src, 74 + g * 4).to_u64()
+            Group {
+                mag: [iq3s_pair(q, h), iq3s_pair(q >> 16, h >> 2), iq3s_pair(q >> 32, h >> 4), iq3s_pair(q >> 48, h >> 6)],
+                sgn: [spread(s & 255), spread((s >> 8) & 255), spread((s >> 16) & 255), spread(s >> 24)],
+                lo: f, hi: f,
+            }
+        }
+        _ => {
+            let q = std.bytes.load_u32_le(src, 2 + g * 4).to_u64()
+            let h = src[66 + g].to_u64()
+            let sc = src[74 + g].to_u64()
+            let s = std.bytes.load_u32_le(src, 34 + g * 4).to_u64()
+            Group {
+                mag: [
+                    bloody_qwen.grids.IQ2S[(q & 255) | ((h & 3) << 8)], bloody_qwen.grids.IQ2S[((q >> 8) & 255) | (((h >> 2) & 3) << 8)],
+                    bloody_qwen.grids.IQ2S[((q >> 16) & 255) | (((h >> 4) & 3) << 8)], bloody_qwen.grids.IQ2S[(q >> 24) | (((h >> 6) & 3) << 8)],
+                ],
+                sgn: [spread(s & 255), spread((s >> 8) & 255), spread((s >> 16) & 255), spread(s >> 24)],
+                lo: d * (2 * (sc & 15) + 1).to_f32(), hi: d * (2 * (sc >> 4) + 1).to_f32(),
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn iq3_pair(p: u64) -> u64 {
+    bloody_qwen.grids.IQ3XXS[p & 255].to_u64() | (bloody_qwen.grids.IQ3XXS[(p >> 8) & 255].to_u64() << 32)
+}
+
+@inline(always)
+priv fn iq3s_pair(p: u64, h: u64) -> u64 {
+    let lo = bloody_qwen.grids.IQ3S[(p & 255) | ((h & 1) << 8)].to_u64()
+    lo | (bloody_qwen.grids.IQ3S[((p >> 8) & 255) | (((h >> 1) & 1) << 8)].to_u64() << 32)
+}
+
+/// Dot product of one codebook-quantized row with one activation row, never materializing blocks.
+@inline(always) @overflow(wrap)
+priv fn book_row(ty: u32, w: [u8], a: Acts) -> f32 {
+    let bb = block_bytes(ty)
+    let unit: f32 = match ty { 21 => 1.0, 18 => 0.25, _ => 0.125 }
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    for k in 0..a.dim / 256 {
+        let src = w[k * bb..(k + 1) * bb]
+        let q = a.q.view_of()[k * 256..k * 256 + 256]
+        let s = a.s.view_of()[k * 8..k * 8 + 8]
+        let d = half(src, 0) * unit
+        for g in 0..8u64 {
+            let p = group(ty, src, d, g)
+            let mag = std.simd.u8x32.load(bytes4(p.mag), 0)
+            let m = std.simd.i8x32.load(bytes4(p.sgn), 0)
+            let x = std.simd.i8x32.wrapping_sub(std.simd.i8x32.load(q, g * 32) ^ m, m)
+            let sum = std.simd.i32x8.to_f32(std.simd.u8x32.usdot(zero, mag, x))
+            let lo = p.lo * s[g]
+            let hi = p.hi * s[g]
+            acc = std.simd.f32x8.fma(sum, std.simd.f32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]), acc)
+        }
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// Dot product of one `Q8_0` row with one activation row.
+@overflow(wrap)
+priv fn q8_row(w: [u8], a: Acts) -> f32 {
+    let zero = std.simd.i32x8.splat(0)
+    let zi = std.simd.i8x32.splat(0)
+    let zu = std.simd.u8x32.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    let q = a.q.view_of()
+    let s = a.s.view_of()
+    for g in 0..a.dim / 32 {
+        let src = w[g * 34..g * 34 + 34]
+        let wi = std.simd.i8x32.load(src, 2)
+        let wu = std.simd.u8x32.load(src, 2)
+        let neg = wi < zi
+        let x = std.simd.i8x32.load(q, g * 32)
+        let d = std.simd.u8x32.usdot(
+            zero, std.simd.u8x32.select(neg, std.simd.u8x32.wrapping_sub(zu, wu), wu),
+            std.simd.i8x32.select(neg, std.simd.i8x32.wrapping_sub(zi, x), x),
+        )
+        acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(d), std.simd.f32x8.splat(half(src, 0) * s[g]), acc)
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// Dot product of one `Q4_K` or `Q5_K` row with one activation row.
+@inline(always) @overflow(wrap)
+priv fn q45_row(five: bool, w: [u8], a: Acts) -> f32 {
+    let bb: u64 = if five { 176 } else { 144 }
+    let qs: u64 = if five { 48 } else { 16 }
+    let lo4 = std.simd.u8x32.splat(15)
+    let sixteen = std.simd.u8x32.splat(16)
+    let zu = std.simd.u8x32.splat(0)
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    let shift: f32 = 0.0
+    for k in 0..a.dim / 256 {
+        let src = w[k * bb..(k + 1) * bb]
+        let q = a.q.view_of()[k * 256..k * 256 + 256]
+        let s = a.s.view_of()[k * 8..k * 8 + 8]
+        let bs = a.b.view_of()[k * 16..k * 16 + 16]
+        let d = half(src, 0)
+        let u = [std.bytes.load_u32_le(src, 4), std.bytes.load_u32_le(src, 8), std.bytes.load_u32_le(src, 12)]
+        // The 6-bit scales and mins of four groups at a time, one per byte.
+        let sc = [u[0] & 0x3f3f3f3f, (u[2] & 0x0f0f0f0f) | ((u[0] >> 2) & 0x30303030)]
+        let mi = [u[1] & 0x3f3f3f3f, ((u[2] >> 4) & 0x0f0f0f0f) | ((u[1] >> 2) & 0x30303030)]
+        let mins: f32 = 0.0
+        for j in 0..4u64 {
+            let raw = std.simd.u8x32.load(src, qs + j * 32)
+            for half_of in 0..2u64 {
+                let g = j * 2 + half_of
+                let v = if half_of == 0 { raw & lo4 } else { (raw >> 4) & lo4 }
+                if five {
+                    let h = std.simd.u8x32.load(src, 16) & std.simd.u8x32.splat(1u8 << g.to_u8())
+                    v = v | std.simd.u8x32.select(h == zu, zu, sixteen)
+                }
+                let by = ((g % 4) * 8).to_u32()
+                let f = d * ((sc[g / 4] >> by) & 255).to_f32() * s[g]
+                let dot = std.simd.u8x32.usdot(zero, v, std.simd.i8x32.load(q, g * 32))
+                acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(dot), std.simd.f32x8.splat(f), acc)
+                mins += ((mi[g / 4] >> by) & 255).to_f32() * (bs[g * 2] + bs[g * 2 + 1])
+            }
+        }
+        shift += half(src, 2) * mins
+    }
+    std.simd.f32x8.reduce_add(acc) - shift
+}
+
+/// Dot product of one `Q6_K` row with one activation row.
+@overflow(wrap)
+priv fn q6_row(w: [u8], a: Acts) -> f32 {
+    let lo4 = std.simd.u8x32.splat(15)
+    let top2 = std.simd.u8x32.splat(48)
+    let zero = std.simd.i32x8.splat(0)
+    let acc = std.simd.f32x8.splat(0.0)
+    let shift: f32 = 0.0
+    for k in 0..a.dim / 256 {
+        let src = w[k * 210..(k + 1) * 210]
+        let q = a.q.view_of()[k * 256..k * 256 + 256]
+        let s = a.s.view_of()[k * 8..k * 8 + 8]
+        let bs = a.b.view_of()[k * 16..k * 16 + 16]
+        let d = half(src, 208)
+        let mins: f32 = 0.0
+        for j in 0..2u64 {
+            let h = std.simd.u8x32.load(src, 128 + j * 32)
+            let r0 = std.simd.u8x32.load(src, j * 64)
+            let r1 = std.simd.u8x32.load(src, j * 64 + 32)
+            let v = [
+                (r0 & lo4) | ((h << 4) & top2), (r1 & lo4) | ((h << 2) & top2),
+                ((r0 >> 4) & lo4) | (h & top2), ((r1 >> 4) & lo4) | ((h >> 2) & top2),
+            ]
+            for l in 0..4u64 {
+                let g = j * 4 + l
+                let s0 = signed8(src[192 + g * 2])
+                let s1 = signed8(src[193 + g * 2])
+                let f = d * s[g]
+                let lo = s0 * f
+                let hi = s1 * f
+                let dot = std.simd.u8x32.usdot(zero, v[l], std.simd.i8x32.load(q, g * 32))
+                acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(dot), std.simd.f32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]), acc)
+                mins += s0 * bs[g * 2] + s1 * bs[g * 2 + 1]
+            }
+        }
+        shift += d * 32.0 * mins
+    }
+    std.simd.f32x8.reduce_add(acc) - shift
+}
+
+/// [[mul_rows]] for a single activation row, fused with decoding. False if `ty` has no fused form.
+priv fn mul_rows_one(ty: u32, w: [u8], rb: u64, a: Acts, mut out: [f32]) -> bool {
+    match ty {
+        8 => for r in 0..out.len() { out[r] = q8_row(w[r * rb..(r + 1) * rb], a) },
+        12 => for r in 0..out.len() { out[r] = q45_row(false, w[r * rb..(r + 1) * rb], a) },
+        13 => for r in 0..out.len() { out[r] = q45_row(true, w[r * rb..(r + 1) * rb], a) },
+        14 => for r in 0..out.len() { out[r] = q6_row(w[r * rb..(r + 1) * rb], a) },
+        16 => for r in 0..out.len() { out[r] = book_row(16, w[r * rb..(r + 1) * rb], a) },
+        17 => for r in 0..out.len() { out[r] = book_row(17, w[r * rb..(r + 1) * rb], a) },
+        18 => for r in 0..out.len() { out[r] = book_row(18, w[r * rb..(r + 1) * rb], a) },
+        21 => for r in 0..out.len() { out[r] = book_row(21, w[r * rb..(r + 1) * rb], a) },
+        22 => for r in 0..out.len() { out[r] = book_row(22, w[r * rb..(r + 1) * rb], a) },
+        _ => return false,
+    }
+    true
+}
+
+/// Bytes of weights brought into cache ahead of decoding.
+priv const WINDOW: u64 = 16384
+
+/// Loads one word per cache line of `w`. Decoding is too sparse in loads for the hardware to keep
+/// many misses in flight; this loop overlaps them, which about doubles throughput on cold weights.
+@overflow(wrap)
+priv fn pull(w: [u8]) {
+    let sum: u64 = 0
+    for i in 0..w.len() / 64 { sum += std.bytes.load_u64_le(w, i * 64) }
+    let _ = std.u64.black_box(sum)
+}
+
 /// Multiplies consecutive weight rows by all activation rows: `out[r * n + t] = w[r] . a[t]`.
 ///
 /// `w` starts at the first row and `out.len / n` rows are computed.
 pub fn mul_rows(ty: u32, w: [u8], a: Acts, mut out: [f32]) {
     let n = a.n
     let rows = out.len() / n
-    let blocks = a.dim / 256
-    let bb = block_bytes(ty)
-    let rb = bb * blocks
+    let rb = block_bytes(ty) * (a.dim / 256)
+    let step = std.num.max(1, WINDOW / rb)
+    let r: u64 = 0
+    while r < rows {
+        let to = std.num.min(r + step, rows)
+        let part = w[r * rb..to * rb]
+        pull(part)
+        if n > 1 || !mul_rows_one(ty, part, rb, a, mut out[r * n..to * n]) {
+            mul_rows_batch(ty, part, rb, a, mut out[r * n..to * n])
+        }
+        r = to
+    }
+}
+
+priv fn mul_rows_batch(ty: u32, w: [u8], rb: u64, a: Acts, mut out: [f32]) {
+    let n = a.n
+    let rows = out.len() / n
     if is_float(ty) {
         let row: Vec<f32> = Vec.filled(a.dim, 0.0)
         for r in 0..rows {
@@ -413,10 +778,11 @@ pub fn mul_rows(ty: u32, w: [u8], a: Acts, mut out: [f32]) {
         }
         return
     }
+    let bb = block_bytes(ty)
     let b = Block.new()
     for r in 0..rows {
         for t in 0..n { out[r * n + t] = 0.0 }
-        for k in 0..blocks {
+        for k in 0..a.dim / 256 {
             let at = r * rb + k * bb
             decode(ty, w[at..at + bb], mut b)
             for t in 0..n { out[r * n + t] = out[r * n + t] + dot_block(b, a, t, k) }

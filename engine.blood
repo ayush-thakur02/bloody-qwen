@@ -424,13 +424,24 @@ pub struct Job {
 }
 
 /// Softmax router: every token's top experts with weights renormalized to sum to one.
-priv fn route(c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, n: u64) -> Vec<Job> {
+priv fn route(c: bloody_qwen.model.Config, w: bloody_qwen.model.Moe, x: Vec<f32>, n: u64) -> Vec<Job> needs { std.tasks.Tasks } {
     let by: Vec<Job> = []
     for e in 0..c.experts + 1 { by.push(Job { expert: e, toks: [], weight: [], hidden: [] }) }
+    let xv = x.view_of()
+    let rv = w.router.view_of()
+    // `score[e * n + t]`, so that each expert's weights are read once.
+    let score: Vec<f32> = Vec.filled(c.experts * n, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut score.view_of_mut(), 32 * n, { i: u64, mut part: [f32] => {
+        for j in 0..part.len() {
+            let e = i * 32 + j / n
+            let at = j % n * c.embd
+            part[j] = bloody_qwen.nn.dot(xv[at..at + c.embd], rv[e * c.embd..(e + 1) * c.embd])
+        }
+    } })
     let p: Vec<f32> = Vec.filled(c.experts, 0.0)
     for t in 0..n {
-        let xt = x.view_of()[t * c.embd..(t + 1) * c.embd]
-        for e in 0..c.experts { p[e] = bloody_qwen.nn.dot(xt, w.router.view_of()[e * c.embd..(e + 1) * c.embd]) }
+        let xt = xv[t * c.embd..(t + 1) * c.embd]
+        for e in 0..c.experts { p[e] = score[e * n + t] }
         bloody_qwen.nn.softmax(mut p.view_of_mut())
         let top: Vec<u64> = []
         let sum: f32 = 0.0
